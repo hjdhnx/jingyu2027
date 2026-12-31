@@ -287,7 +287,7 @@ button:disabled { opacity: 0.45; cursor: default; }
   max-width: 96%; overflow: hidden; text-overflow: ellipsis;
 }
 .jy-ride-controls { display: flex; gap: 10px; }
-.jy-ride-controls button { flex: 1; padding: 15px 4px; font-size: 15px; font-weight: 700; touch-action: none; user-select: none; -webkit-user-select: none; }
+.jy-ride-controls button { flex: 1; padding: 15px 2px; font-size: 14px; white-space: nowrap; font-weight: 700; touch-action: none; user-select: none; -webkit-user-select: none; }
 .jy-ride-controls button.jy-hold-active { background: linear-gradient(135deg, #ffb3c8, #ffd9a0); color: #7a3b4f; transform: scale(0.97); }
 .jy-scene { touch-action: none; user-select: none; -webkit-user-select: none; }
 
