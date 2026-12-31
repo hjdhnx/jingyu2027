@@ -1,0 +1,99 @@
+name: Build VPM
+# 单一 React 源码（client/）构建静态分离产物进 VPM 包，与 Muse 空间版
+# 同源同版；旧原生 JS 实现已于 v2.4.3 删除，不再有第二套 UI。
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['client/**', 'module/**', 'vodplus-sdk/**', 'package.json', 'bun.lock', 'tsconfig.json', 'tools/smoke.mjs', '.github/workflows/module.yml']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 还原 SDK 二进制
+        run: |
+          for f in vodplus-sdk/b64/*.b64; do
+            name=$(basename "$f" .b64)
+            case "$name" in
+              gradle-wrapper.jar) out=vodplus-sdk/dist/wrapper/$name ;;
+              module-check.jar|module-pack.jar) out=vodplus-sdk/tools/$name ;;
+              *) out=vodplus-sdk/dist/$name ;;
+            esac
+            base64 -d "$f" > "$out"
+          done
+          ls -lh vodplus-sdk/dist vodplus-sdk/tools
+      - name: 安装依赖
+        run: bun install --frozen-lockfile
+      - name: 类型检查
+        run: bun run typecheck
+      - name: 构建 React 分离产物进模块 assets（清空旧产物，不许混包）
+        run: bun client/build-vpm.mjs module/src/main/assets
+      - name: 断言包内版本与 module.json 一致
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          info = json.load(open('module/src/main/assets/build-info.json'))
+          module = json.load(open('module/module.json'))
+          print('build-info:', info['version'], len(info['files']), 'files')
+          print('module.json:', module['version'], module['versionCode'])
+          sys.exit(0 if info['version'] == module['version'] else 1)
+          PY
+      - name: 冒烟（真实加载包内产物：老存档延续+新玩家+零报错）
+        run: node tools/smoke.mjs module/src/main/assets
+      - name: 还原模块图标（构建已清空 assets，图标后放）
+        run: base64 -d module/icon.png.b64 > module/src/main/assets/module-icon.png
+      - name: 恢复模块签名密钥缓存
+        uses: actions/cache@v4
+        with:
+          path: module/.keys
+          key: jingyu2027-module-signing-keys-v1
+      - name: 安装 Android SDK 36
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+      - name: 离线自检
+        run: java -jar vodplus-sdk/tools/module-check.jar module --strict
+      - name: 构建 VPM
+        run: java -classpath vodplus-sdk/dist/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain -p module bundleReleaseVpm --no-daemon
+      - name: 包目录核对（React 产物在包、原生 JS 残留不在包）
+        run: |
+          vpm=$(ls module/build/outputs/modules/*.vpm)
+          echo "== $vpm =="
+          unzip -l "$vpm" | head -30
+          unzip -l "$vpm" | tail -5
+          unzip -l "$vpm" > /tmp/vpm-list.txt
+          grep -q 'assets/game.html' /tmp/vpm-list.txt
+          grep -q 'assets/build-info.json' /tmp/vpm-list.txt
+          grep -qE 'assets/assets/vpm-[^ ]+\.js' /tmp/vpm-list.txt
+          if grep -qE 'assets/(js/|img/|style\.css)' /tmp/vpm-list.txt; then
+            echo '包内仍有原生 JS 残留（assets/js|img|style.css），拒绝发布'
+            exit 1
+          fi
+          echo '包目录核对通过'
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: jingyu2027-vpm
+          path: module/build/outputs/modules/*.vpm
+      - name: 发布到 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver=$(python3 -c "import json;print(json.load(open('module/module.json'))['version'])")
+          tag="module-v$ver"
+          gh release create "$tag" --title "鲸遇模块 v$ver" --notes "影视＋扩展模块：设置 → 扩展模块 → ＋ 选择 .vpm 安装。" 2>/dev/null || true
+          cp module/build/outputs/modules/*.vpm "jingyu2027-v$ver-any.vpm"
+          gh release upload "$tag" "jingyu2027-v$ver-any.vpm" --clobber

@@ -1,0 +1,26 @@
+{
+  "dependencies": {
+    "react": "19.2.5",
+    "react-dom": "19.2.5"
+  },
+  "description": "鲸遇：单一 React 源码，构建静态分离产物同时供 Muse 空间与 VPM 模块。版本号单一源在 client/src/game.ts 的 VERSION，本文件 version 仅作包标识、发版时同步。",
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "bun-plugin-tailwind": "0.0.15",
+    "jsdom": "^31.3.0",
+    "tailwindcss": "4.1.13",
+    "tailwindcss-safe-area": "1.3.0",
+    "typescript": "5.6.3"
+  },
+  "name": "jingyu2027",
+  "private": true,
+  "scripts": {
+    "build:vpm": "bun client/build-vpm.mjs",
+    "smoke": "node tools/smoke.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}

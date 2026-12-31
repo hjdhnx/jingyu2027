@@ -1,0 +1,17 @@
+// 普通模块、独立 UI、示例收集与发布任务共用同一份文件名规则。
+ext.vpmFileName = { descriptor, String abi ->
+    def data = descriptor instanceof File ? new groovy.json.JsonSlurper().parse(descriptor, 'UTF-8') : descriptor
+    String name = data.name?.toString()?.trim()?.replaceAll(/[\\\/:*?"<>|\p{Cntrl}]/, '_')
+    String version = data.version?.toString()?.trim()?.replaceFirst(/^[vV][.]?/, '')
+    if (!name) throw new GradleException('module.json 的 name 不能为空')
+    if (!(version ==~ /[0-9]+(?:[.][0-9]+){0,2}/))
+        throw new GradleException('module.json 的 version 请填写三段数字，例如 1.2.3')
+    if (!(abi in ['any', 'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64']))
+        throw new GradleException("不支持的模块架构 $abi")
+    // 旧版短版本号只在文件名中补零，保持签名清单原值。
+    version += '.0' * (2 - version.count('.'))
+    String filename = name + '-v' + version + '-' + abi + '.vpm'
+    if (filename.getBytes('UTF-8').length > 255)
+        throw new GradleException('VPM 文件名过长，请缩短 module.json 的 name 或 version')
+    return filename
+}

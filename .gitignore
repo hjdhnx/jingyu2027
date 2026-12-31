@@ -1,0 +1,11 @@
+module/.keys/
+module/build/
+vodplus-sdk/dist/*.jar
+vodplus-sdk/tools/*.jar
+vodplus-sdk/dist/wrapper/*.jar
+node_modules/
+client/dist-vpm/
+module/src/main/assets/
+module/icon.png
+market-icon.png
+node_modules
