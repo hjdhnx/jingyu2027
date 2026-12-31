@@ -228,7 +228,7 @@ button:disabled { opacity: 0.45; cursor: default; }
 .jy-ride { position: fixed; inset: 0; z-index: 20; overflow: hidden; background: #2a2440; }
 .jy-ride-head { position: absolute; left: 10px; right: 10px; top: calc(10px + env(safe-area-inset-top)); z-index: 8;
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap; pointer-events: none;
-  background: rgba(255,248,238,.72); backdrop-filter: blur(8px); border-radius: 999px; padding: 6px 12px 6px 6px;
+  background: rgba(255,248,238,.72); backdrop-filter: blur(8px); border-radius: 22px; padding: 8px 12px 8px 8px;
   box-shadow: 0 6px 20px rgba(90,50,70,.25); }
 .jy-ride-head button { pointer-events: auto; border-radius: 999px; padding: 7px 12px; }
 .jy-ride-title { display: flex; flex-direction: column; }
@@ -244,7 +244,7 @@ button:disabled { opacity: 0.45; cursor: default; }
 }
 .jy-ride-collected { display: flex; gap: 8px; font-size: 13px; }
 .jy-progress {
-  position: absolute; left: 14px; right: 14px; top: calc(72px + env(safe-area-inset-top)); z-index: 8;
+  position: absolute; left: 14px; right: 14px; top: calc(122px + env(safe-area-inset-top)); z-index: 8;
   height: 10px; border-radius: 999px;
   background: rgba(255,255,255,.8); border: 1px solid var(--border);
 }
@@ -269,7 +269,7 @@ button:disabled { opacity: 0.45; cursor: default; }
   border: 2px solid rgba(255,253,248,.9); box-shadow: var(--shadow); flex: none;
 }
 .jy-rider-decor {
-  position: absolute; left: 10px; top: calc(96px + env(safe-area-inset-top)); z-index: 6;
+  position: absolute; left: 10px; top: calc(140px + env(safe-area-inset-top)); z-index: 6;
   font-size: 17px; letter-spacing: 2px; white-space: nowrap; pointer-events: none;
   background: rgba(255,253,248,.85); padding: 2px 9px; border-radius: 999px;
 }
@@ -278,7 +278,7 @@ button:disabled { opacity: 0.45; cursor: default; }
   font-size: 24px; pointer-events: none; transition: left 0.3s ease;
 }
 .jy-ride-toast {
-  position: absolute; left: 50%; top: calc(96px + env(safe-area-inset-top)); transform: translateX(-50%); z-index: 6;
+  position: absolute; left: 50%; top: calc(140px + env(safe-area-inset-top)); transform: translateX(-50%); z-index: 6;
   background: rgba(93,58,72,.88); color: #fff3e2; padding: 7px 14px; border-radius: 999px;
   font-size: 13px; white-space: nowrap; max-width: 94%;
 }

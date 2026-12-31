@@ -1050,7 +1050,7 @@ function pickScenery(n: number, side: number, chapterIdx: number): SceneryEnt | 
   }
   const r = hash(n, side < 0 ? 11 : 23);
   if (side < 0 && r < 0.055) return { z, side, kind: "bench", offset: 1.52, flip: false };
-  if (r >= 0.055 && r < 0.105) return { z, side, kind: "sign", offset: 1.46, flip: side > 0 };
+  if (r >= 0.055 && r < 0.105) return { z, side, kind: "sign", offset: side > 0 ? 1.3 : 1.46, flip: side > 0 };
   const table = SCENERY[Math.min(chapterIdx, SCENERY.length - 1)] ?? SCENERY[0]!;
   let acc = 0;
   let kind: SpriteKind = "tree-a";
@@ -1059,8 +1059,9 @@ function pickScenery(n: number, side: number, chapterIdx: number): SceneryEnt | 
     acc += w;
     if (roll <= acc) { kind = k; break; }
   }
+  // 右侧岸线在 offset≈1.5，景物必须落在岸上，不能漂到海面
   const offset = TREE_KINDS.includes(kind)
-    ? 1.44 + hash(n, side < 0 ? 53 : 67) * 0.3
+    ? (side > 0 ? 1.24 + hash(n, 67) * 0.14 : 1.44 + hash(n, 53) * 0.3)
     : 1.18 + hash(n, side < 0 ? 59 : 71) * 0.2;
   return { z, side, kind, offset, flip: hash(n, side < 0 ? 73 : 83) > 0.5 };
 }
