@@ -1,6 +1,8 @@
 // 《鲸遇》主界面与骑行玩法。单一 React 源码双供空间/VPM，存档走 SaveAdapter。
 // 治愈向：无战斗、无失败；水洼石子只轻轻减速。收集、遇见、许愿、遇见2027。
-import { useCallback, useEffect, useRef, useState } from "react";
+// v1.0.1 骑行重做：真·伪3D向前骑行（canvas）——路面分段滚动、两边插画景物
+// 从消失点生成透视放大掠过、收集物与世界同速接近；远景只保留天空/落日/海面。
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import {
   CHAPTERS, CURRENCIES, DECORS, EVENTS, KEEPSAKES, MOOD_LINES, VERSION,
   fmt, parseSave, todayKey,
@@ -11,18 +13,43 @@ import posterImg from "./assets/poster.webp";
 import bgDuskImg from "./assets/bg-dusk.webp";
 import bgNightImg from "./assets/bg-night.webp";
 import riderSprite from "./assets/rider-sprite.webp";
+import treeAImg from "./assets/tree-a.webp";
+import treeBImg from "./assets/tree-b.webp";
+import treeBlossomImg from "./assets/tree-blossom.webp";
+import treePineImg from "./assets/tree-pine.webp";
+import lampImg from "./assets/lamp.webp";
+import benchImg from "./assets/bench.webp";
+import signImg from "./assets/sign.webp";
+import bushImg from "./assets/bush.webp";
+import fenceImg from "./assets/fence.webp";
 
 type Screen = "home" | "ride" | "album" | "decor" | "wish";
 
 interface RideItem {
   id: number;
   lane: number;
-  y: number; // 0-100，纵向位置 %
+  wz: number; // 世界坐标（与景物同一条路），z = wz - worldZ 为前方距离
   kind: "collect" | "puddle" | "stone" | "firefly" | "secret";
-  py?: number;
   cur?: Currency;
-  taken?: boolean;
 }
+
+/** 骑行模拟共享状态：50ms 逻辑 tick 写、canvas rAF 读并平滑插值。 */
+interface RideSim {
+  worldZ: number;
+  speed: number; // 世界单位/秒，与里程速率/倍速/减速/摇铃一致
+  darkness: number;
+  lane: number;
+  paused: boolean;
+  chapterIdx: number;
+  items: RideItem[];
+  bellAt: number;
+  slowed: boolean;
+  darkOverride?: number; // 自测钩子指定天色（录夜路段/验收用），正常游玩不用
+}
+
+const RIDER_Z = 3; // 骑手所在世界深度，收集物到此判定
+const SPAWN_Z = 55; // 收集物在消失点附近生成
+const GROUP_SPACING = 8.5; // 两边景物组间距（世界单位），正常速度约 0.7-1.2 秒掠过一组
 
 interface RideState {
   chapter: Chapter;
@@ -45,13 +72,6 @@ interface RideState {
 }
 
 const LANE_X = [21, 50, 79];
-// 花瓣/萤火虫粒子（固定参数避免每帧重排）
-const PARTICLES = Array.from({ length: 16 }, (_, i) => ({
-  left: (i * 61) % 96 + 2,
-  delay: (i * 1.37) % 9,
-  dur: 7 + ((i * 53) % 5),
-  size: 5 + ((i * 29) % 5),
-}));
 let itemSeq = 1;
 
 export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
@@ -65,6 +85,11 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
   const [fireworks, setFireworks] = useState(0);
   const baseRevRef = useRef(0);
   const saveRef = useRef<Save | null>(null);
+  const rideRef = useRef<RideState | null>(null);
+  const simRef = useRef<RideSim>({
+    worldZ: 0, speed: 0, darkness: 0, lane: 1, paused: true,
+    chapterIdx: 0, items: [], bellAt: 0, slowed: false,
+  });
   const versionTaps = useRef(0);
   const appliedRef = useRef(false);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -132,13 +157,29 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
   // ---------- 骑行 ----------
   const startRide = useCallback((chapter: Chapter) => {
     appliedRef.current = false;
-    setRide({
-      chapter, dist: 0, lane: 1, items: [], slowUntil: 0,
+    const chapterIdx = CHAPTERS.findIndex((x) => x.id === chapter.id);
+    simRef.current = {
+      worldZ: 0, speed: 0, darkness: Math.min(0.88, chapterIdx * 0.09),
+      lane: 1, paused: false, chapterIdx, items: [], bellAt: 0, slowed: false,
+    };
+    // 开局路上预置收集物（远近错落），一出发就有光迎面而来
+    const seedItems: RideItem[] = Array.from({ length: 6 }, (_, i) => {
+      const lane = Math.floor(Math.random() * 3);
+      const wz = 11 + i * 7.5 + Math.random() * 3;
+      if (i === 4) return { id: itemSeq++, lane, wz, kind: "puddle" as const };
+      const cur = chapter.drops[Math.floor(Math.random() * chapter.drops.length)] ?? "glow";
+      return { id: itemSeq++, lane, wz, kind: "collect" as const, cur };
+    });
+    simRef.current.items = seedItems;
+    const fresh: RideState = {
+      chapter, dist: 0, lane: 1, items: seedItems, slowUntil: 0,
       eventStage: 0, activeEvent: null, eventReply: null,
       collected: { glow: 0, shell: 0, petal: 0, star: 0 },
       met: [], finished: false, toast: "",
       comfort: 72, secretSpawned: false, activeSecret: false, secretPending: false, bellAt: 0,
-    });
+    };
+    rideRef.current = fresh; // 同步给 tick，防下一 tick 用旧状态覆盖新一段
+    setRide(fresh);
     setScreen("ride");
   }, []);
 
@@ -171,104 +212,149 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
     if (completed && r.chapter.id === "plaza2027") setFireworks((n) => n + 1);
   }, [updateSave]);
 
-  // 骑行主循环
+  // 骑行主循环：里程/收集物/两边景物共用同一世界坐标，速度严格一致。
+  // 逻辑 50ms 一 tick 写 simRef，canvas rAF 读 simRef 平滑插值绘制。
+  useEffect(() => { rideRef.current = ride; }, [ride]);
   useEffect(() => {
-    if (screen !== "ride" || !ride || ride.finished || ride.activeEvent || ride.activeSecret) return;
+    if (screen !== "ride") return;
+    let lastTick = Date.now();
     const timer = setInterval(() => {
-      setRide((prev) => {
-        if (!prev || prev.finished || prev.activeEvent || prev.activeSecret) return prev;
-        if (prev.secretPending && !prev.activeSecret) {
-          return { ...prev, secretPending: false, activeSecret: true };
-        }
-        const now = Date.now();
-        const slowed = now < prev.slowUntil;
-        const speedMul = (testMode ? 12 : 1) * (slowed ? 0.4 : 1);
-        const dt = 0.05;
-        const distRate = (prev.chapter.distance / 55) * speedMul; // 约55秒一段
-        const dist = prev.dist + distRate * dt;
-        const fall = 26 * speedMul * dt; // 物品下落 %/tick
-        // 时间推进：傍晚金色→暮色→夜路（章节越后、路程越深，天色越暗）
-        const chapterIdx = CHAPTERS.findIndex((x) => x.id === prev.chapter.id);
-        const darkness = Math.min(0.88, chapterIdx * 0.09 + (dist / prev.chapter.distance) * 0.5);
-        let comfort = prev.comfort;
-        if (darkness > 0.45) comfort = Math.max(18, comfort - dt * 1.6); // 一点点小害怕，但有车灯兜底
-        else comfort = Math.min(100, comfort + dt * 2);
+      const tickNow = Date.now();
+      const tickDt = Math.min(0.12, Math.max(0.02, (tickNow - lastTick) / 1000));
+      lastTick = tickNow;
+      const prev = rideRef.current;
+      const sim = simRef.current;
+      if (!prev || prev.finished || prev.activeEvent || prev.activeSecret) {
+        sim.paused = true;
+        sim.speed = 0;
+        if (prev) { sim.lane = prev.lane; sim.items = prev.items; }
+        return;
+      }
+      if (prev.secretPending) {
+        const next = { ...prev, secretPending: false, activeSecret: true };
+        rideRef.current = next;
+        setRide(next);
+        sim.paused = true;
+        sim.speed = 0;
+        return;
+      }
+      const now = Date.now();
+      const slowed = now < prev.slowUntil;
+      const bellBoost = now - prev.bellAt < 2500 && prev.bellAt > 0 ? 1.25 : 1;
+      const speedMul = (testMode ? 12 : 1) * (slowed ? 0.4 : 1) * bellBoost;
+      const dt = tickDt; // 真实 elapsed：卡顿/节流时世界速度仍与时间一致
+      const baseRate = prev.chapter.distance / 55; // 约55秒一段
+      const dist = prev.dist + baseRate * speedMul * dt;
+      // 世界速度与里程同比例（倍速视觉封顶 ×5 防频闪，逻辑里程仍 ×12）
+      const visualSpeed = baseRate * 0.66 * Math.min(speedMul, 5);
+      const prevWorldZ = sim.worldZ;
+      sim.worldZ += visualSpeed * dt;
+      sim.speed = visualSpeed;
+      sim.paused = false;
+      sim.lane = prev.lane;
+      sim.slowed = slowed;
+      sim.bellAt = prev.bellAt;
+      // 时间推进：傍晚金色→暮色→夜路（章节越后、路程越深，天色越暗）
+      const chapterIdx = CHAPTERS.findIndex((x) => x.id === prev.chapter.id);
+      sim.chapterIdx = chapterIdx;
+      const darkness = sim.darkOverride ?? Math.min(0.88, chapterIdx * 0.09 + (dist / prev.chapter.distance) * 0.5);
+      sim.darkness = darkness;
+      let comfort = prev.comfort;
+      if (darkness > 0.45) comfort = Math.max(18, comfort - dt * 1.6); // 一点点小害怕，但有车灯兜底
+      else comfort = Math.min(100, comfort + dt * 2);
 
-        // 朋友事件触发（35% / 70%）
-        const marks = [0.35, 0.7];
-        const stage = prev.eventStage;
-        if (stage < prev.chapter.events.length && dist >= prev.chapter.distance * (marks[stage] ?? 0.9)) {
-          return { ...prev, dist, activeEvent: prev.chapter.events[stage] ?? null, eventReply: null, eventStage: stage + 1 };
-        }
+      // 朋友事件触发（35% / 70%）：世界停住，恢复后继续
+      const marks = [0.35, 0.7];
+      const stage = prev.eventStage;
+      if (stage < prev.chapter.events.length && dist >= prev.chapter.distance * (marks[stage] ?? 0.9)) {
+        const next = { ...prev, dist, activeEvent: prev.chapter.events[stage] ?? null, eventReply: null, eventStage: stage + 1 };
+        rideRef.current = next;
+        setRide(next);
+        sim.paused = true;
+        sim.speed = 0;
+        sim.items = prev.items;
+        return;
+      }
 
-        // 生成物品
-        let items: RideItem[] = prev.items.map((it) => ({ ...it, y: it.y + fall, py: it.y }));
-        let secretSpawned = prev.secretSpawned;
-        if (!secretSpawned && dist >= prev.chapter.distance * 0.55) {
-          secretSpawned = true;
-          items.push({ id: itemSeq++, lane: Math.floor(Math.random() * 3), y: -6, kind: "secret" });
+      // 生成物品（消失点附近，与景物同速接近）
+      const items: RideItem[] = [...prev.items];
+      let secretSpawned = prev.secretSpawned;
+      if (!secretSpawned && dist >= prev.chapter.distance * 0.55) {
+        secretSpawned = true;
+        items.push({ id: itemSeq++, lane: Math.floor(Math.random() * 3), wz: sim.worldZ + SPAWN_Z, kind: "secret" });
+      }
+      if (darkness > 0.4 && Math.random() < 0.028 * (dt / 0.05)) {
+        items.push({ id: itemSeq++, lane: Math.floor(Math.random() * 3), wz: sim.worldZ + SPAWN_Z, kind: "firefly" });
+      }
+      if (Math.random() < 0.046 * (dt / 0.05) * (testMode ? 2 : 1)) {
+        const lane = Math.floor(Math.random() * 3);
+        const roll = Math.random();
+        if (roll < 0.2) {
+          items.push({ id: itemSeq++, lane, wz: sim.worldZ + SPAWN_Z, kind: Math.random() < 0.5 ? "puddle" : "stone" });
+        } else {
+          const drops = prev.chapter.drops;
+          const cur = drops[Math.floor(Math.random() * drops.length)] ?? "glow";
+          items.push({ id: itemSeq++, lane, wz: sim.worldZ + SPAWN_Z, kind: "collect", cur });
         }
-        if (darkness > 0.4 && Math.random() < 0.05) {
-          items.push({ id: itemSeq++, lane: Math.floor(Math.random() * 3), y: -6, kind: "firefly" });
-        }
-        if (Math.random() < 0.055 * (testMode ? 2 : 1)) {
-          const lane = Math.floor(Math.random() * 3);
-          const roll = Math.random();
-          if (roll < 0.2) {
-            items.push({ id: itemSeq++, lane, y: -6, kind: Math.random() < 0.5 ? "puddle" : "stone" });
-          } else {
-            const drops = prev.chapter.drops;
-            const cur = drops[Math.floor(Math.random() * drops.length)] ?? "glow";
-            items.push({ id: itemSeq++, lane, y: -6, kind: "collect", cur });
+      }
+
+      // 碰撞：物品世界坐标越过骑手深度时判定（与画面位置严格一致）
+      const collected = { ...prev.collected };
+      let slowUntil = prev.slowUntil;
+      let toastMsg = prev.toast;
+      let secretHit = false;
+      const kept = items.filter((it) => {
+        const zPrev = it.wz - prevWorldZ;
+        const zNow = it.wz - sim.worldZ;
+        if (zNow < -4) return false;
+        if (zPrev > RIDER_Z && zNow <= RIDER_Z && (it.lane === prev.lane || it.kind === "secret")) {
+          if (it.kind === "firefly") {
+            comfort = Math.min(100, comfort + 14);
+            toastMsg = "🪲 萤火虫绕着车灯飞，安心 +14";
+            return false;
+          }
+          if (it.kind === "secret") {
+            toastMsg = "✨ 发现秘密小路口…";
+            secretHit = true;
+            return false;
+          }
+          if (it.kind === "collect" && it.cur) {
+            collected[it.cur] += 1;
+            toastMsg = `${CURRENCIES[it.cur].emoji} +1`;
+            return false;
+          }
+          if (it.kind !== "collect" && now >= slowUntil) {
+            slowUntil = now + 1400;
+            toastMsg = it.kind === "puddle" ? "💦 轻轻溅起水花，慢一点也没关系" : "🪨 小石子，轻轻绕开就好";
+            return false;
           }
         }
-
-        // 碰撞（骑手 y≈78）
-        const collected = { ...prev.collected };
-        let slowUntil = prev.slowUntil;
-        let toastMsg = prev.toast;
-        items = items.filter((it) => {
-          if (it.y > 104) return false;
-          if (!it.taken && (it.py ?? it.y) <= 86 && it.y >= 72 && (it.lane === prev.lane || it.kind === "secret")) {
-            if (it.kind === "firefly") {
-              comfort = Math.min(100, comfort + 14);
-              toastMsg = "🪲 萤火虫绕着车灯飞，安心 +14";
-              return false;
-            }
-            if (it.kind === "secret") {
-              toastMsg = "✨ 发现秘密小路口…";
-              setTimeout(() => setRide((p2) => p2 ? { ...p2, secretPending: true } : p2), 0);
-              return false;
-            }
-            if (it.kind === "collect" && it.cur) {
-              collected[it.cur] += 1;
-              toastMsg = `${CURRENCIES[it.cur].emoji} +1`;
-              return false;
-            }
-            if (it.kind !== "collect" && now >= slowUntil) {
-              slowUntil = now + 1400;
-              toastMsg = it.kind === "puddle" ? "💦 轻轻溅起水花，慢一点也没关系" : "🪨 小石子，轻轻绕开就好";
-              return false;
-            }
-          }
-          return true;
-        });
-
-        const finished = dist >= prev.chapter.distance;
-        const next: RideState = {
-          ...prev, dist: Math.min(dist, prev.chapter.distance),
-          items, collected, slowUntil, toast: toastMsg, finished,
-          comfort, secretSpawned,
-        };
-        if (finished) setTimeout(() => finishRide(next, true), 0);
-        return next;
+        return true;
       });
+
+      const finished = dist >= prev.chapter.distance;
+      const next: RideState = {
+        ...prev, dist: Math.min(dist, prev.chapter.distance),
+        items: kept, collected, slowUntil, toast: toastMsg, finished,
+        comfort, secretSpawned, secretPending: secretHit || prev.secretPending,
+      };
+      sim.items = kept;
+      if (finished) { sim.paused = true; sim.speed = 0; }
+      rideRef.current = next;
+      setRide(next);
+      if (finished) setTimeout(() => finishRide(next, true), 0);
     }, 50);
     return () => clearInterval(timer);
-  }, [screen, ride?.finished, ride?.activeEvent, ride?.activeSecret, testMode, finishRide]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [screen, testMode, finishRide]);
 
   const moveLane = useCallback((dir: -1 | 1) => {
-    setRide((prev) => prev ? { ...prev, lane: Math.max(0, Math.min(2, prev.lane + dir)) } : prev);
+    const prev = rideRef.current;
+    if (!prev) return;
+    const lane = Math.max(0, Math.min(2, prev.lane + dir));
+    simRef.current.lane = lane;
+    const next = { ...prev, lane };
+    rideRef.current = next;
+    setRide(next);
   }, []);
 
   useEffect(() => {
@@ -288,6 +374,8 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
       version: VERSION,
       save: () => saveRef.current,
       ride: () => ride,
+      rideSim: () => simRef.current,
+      setDarkness: (v: number | undefined) => { simRef.current.darkOverride = v; },
       startRide: (i: number) => { const c = CHAPTERS[i]; if (c) startRide(c); },
       moveLane,
       setTestMode,
@@ -415,6 +503,7 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
       {screen === "ride" && ride && (
         <RideScreen
           ride={ride}
+          simRef={simRef}
           equipped={equipped.map((d) => d.emoji)}
           testMode={testMode}
           onMove={moveLane}
@@ -442,10 +531,14 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
           }}
           hasNext={CHAPTERS.findIndex((c) => c.id === ride.chapter.id) < CHAPTERS.length - 1}
           onTestFinish={() => setRide((prev) => prev ? { ...prev, dist: prev.chapter.distance - 1 } : prev)}
-          onBell={() => setRide((prev) => {
-            if (!prev || Date.now() - prev.bellAt < 2500) return prev;
-            return { ...prev, bellAt: Date.now(), comfort: Math.min(100, prev.comfort + 9), toast: "🔔 叮铃——树影里的小伙伴也听见啦，安心 +9" };
-          })}
+          onBell={() => {
+            const prev = rideRef.current;
+            if (!prev || Date.now() - prev.bellAt < 2500) return;
+            const next = { ...prev, bellAt: Date.now(), comfort: Math.min(100, prev.comfort + 9), toast: "🔔 叮铃——树影里的小伙伴也听见啦，安心 +9" };
+            rideRef.current = next;
+            simRef.current.bellAt = next.bellAt;
+            setRide(next);
+          }}
           onSecretDone={() => {
             updateSave((s) => ({
               ...s,
@@ -557,6 +650,7 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
             <h2>🐳 鲸遇 v{VERSION} · 遇见2027</h2>
             <p>傍晚，海边，骑单车。鲸鱼娘沿着两旁有树的海边小路，骑向 2027。</p>
             <ul>
+              <li>🚲 v1.0.1 骑行大重做：真·向前骑行！路面、树影、路灯、花丛从远处迎面掠过，夜里路灯光圈依次亮起、萤火虫向后飘，摇铃还会轻轻加速</li>
               <li>🚲 7 段路线：林荫道 → 海边长堤 → 灯塔坡 → 渔村 → 花树隧道 → 星空桥 → 2027广场</li>
               <li>🌇 左右换道收集晚霞光点、贝壳、花瓣、星星；水洼石子只轻轻减速，绝不失败</li>
               <li>🕊️ 沿途遇见海鸥、乌龟爷爷、小橘猫、小鲸鱼，聊天得纪念物与明信片</li>
@@ -653,6 +747,7 @@ function Fireworks() {
 
 function RideScreen(props: {
   ride: RideState;
+  simRef: RefObject<RideSim>;
   equipped: string[];
   testMode: boolean;
   hasNext: boolean;
@@ -677,12 +772,12 @@ function RideScreen(props: {
   const chapterIdx = CHAPTERS.findIndex((x) => x.id === c.id);
   const darkness = Math.min(0.88, chapterIdx * 0.09 + (ride.dist / c.distance) * 0.5);
   const phase = darkness < 0.3 ? "傍晚" : darkness < 0.55 ? "暮色" : "夜路";
-  const paused = Boolean(ride.activeEvent || ride.activeSecret || ride.finished);
 
   return (
     <main className="jy-ride">
       <header className="jy-ride-head">
         <button type="button" onClick={props.onQuit}>← 回家</button>
+        <img className="jy-ride-thumb" src={darkness > 0.5 ? bgNightImg : bgDuskImg} alt={`${c.name}风景`} />
         <div className="jy-ride-title">
           <strong>{c.emoji} {c.name}</strong>
           <small>{fmt(ride.dist)}/{fmt(c.distance)} 米 · v{VERSION}</small>
@@ -715,74 +810,15 @@ function RideScreen(props: {
           else if (start - end > 24) props.onMove(-1);
         }}
       >
-        {/* 真场景美术：傍晚/夜路同构图双图随天色交叉淡化，缓慢推镜视差 */}
-        <img className={`jy-bg${paused ? " paused" : ""}`} src={bgDuskImg} alt="" aria-hidden="true" />
-        <img
-          className={`jy-bg jy-bg-night${paused ? " paused" : ""}`}
-          src={bgNightImg}
-          alt=""
-          aria-hidden="true"
-          style={{ opacity: Math.max(0, Math.min(1, (darkness - 0.22) / 0.45)) }}
-        />
+        {/* 真·伪3D向前骑行：canvas 世界（路面/景物/收集物/鲸鱼娘同速流动） */}
+        <RideCanvas simRef={props.simRef} chapter={c} />
         <div className="jy-scene-vignette" aria-hidden="true" />
-        {/* 车道引导线：从消失点汇聚，虚线向近处流动 */}
-        <svg className="jy-lanes" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-          <line x1="47" y1="58" x2="6" y2="100" />
-          <line x1="50" y1="58" x2="50" y2="100" />
-          <line x1="53" y1="58" x2="94" y2="100" />
-        </svg>
-        {/* 飘落花瓣（傍晚）/ 萤火虫（夜里）粒子层 */}
-        <div className="jy-particles" aria-hidden="true">
-          {PARTICLES.map((pt, i) => (
-            <span
-              key={i}
-              className={darkness > 0.5 ? "jy-particle firefly" : "jy-particle petal"}
-              style={{
-                left: `${pt.left}%`,
-                animationDelay: `${pt.delay}s`,
-                animationDuration: `${pt.dur}s`,
-                width: pt.size, height: pt.size,
-              }}
-            />
-          ))}
-        </div>
-
-        {ride.items.map((it) => {
-          // 透视映射：远处靠近消失点且小，近处散开且大
-          const f = Math.pow(Math.max(0, Math.min(1, it.y / 85)), 0.75);
-          const x = 50 + (LANE_X[it.lane]! - 50) * f;
-          const top = 54 + it.y * 0.38;
-          const scale = 0.32 + 0.95 * f;
-          const fade = it.y > 96 ? Math.max(0, 1 - (it.y - 96) / 8) : 1;
-          return (
-            <div
-              key={it.id}
-              className={`jy-item kind-${it.kind}${it.cur ? ` cur-${it.cur}` : ""}`}
-              style={{ left: `${x}%`, top: `${top}%`, transform: `translate(-50%,-50%) scale(${scale})`, opacity: fade }}
-              aria-hidden="true"
-            >
-              {it.kind === "collect" && it.cur
-                ? <span className="jy-orb">{CURRENCIES[it.cur].emoji}</span>
-                : it.kind === "secret"
-                  ? <span className="jy-orb secret">✨</span>
-                  : it.kind === "firefly"
-                    ? <span className="jy-firefly-dot" />
-                    : it.kind === "puddle"
-                      ? <span className="jy-puddle" />
-                      : <span className="jy-stone" />}
-            </div>
-          );
-        })}
-
-        <div className="jy-rider" style={{ left: `${LANE_X[ride.lane]}%` }}>
-          <div className="jy-lamp-glow" style={{ opacity: 0.15 + darkness * 0.85 }} aria-hidden="true" />
-          <div className="jy-long-shadow" aria-hidden="true" />
-          <img src={riderSprite} alt="鲸鱼娘骑单车" />
-          {props.equipped.length > 0 && (
-            <div className="jy-rider-decor">{props.equipped.map((e, i) => <span key={i}>{e}</span>)}</div>
-          )}
-          {slowed && <div className="jy-slow">💦</div>}
-        </div>
+        {props.equipped.length > 0 && (
+          <div className="jy-rider-decor" aria-label="已装扮">
+            {props.equipped.map((e, i) => <span key={i}>{e}</span>)}
+          </div>
+        )}
+        {slowed && <div className="jy-slow" style={{ left: `${LANE_X[ride.lane]}%` }}>💦</div>}
 
         {ride.toast && <div className="jy-ride-toast" role="status">{ride.toast}</div>}
         <p className="jy-ride-hint">{darkness > 0.55 ? "夜路有点安静，收集萤火虫、摇铃，车灯会陪你" : "左右滑动换道，收集路上的光，留意秘密小路口"}</p>
@@ -865,4 +901,862 @@ function RideScreen(props: {
       )}
     </main>
   );
+}
+
+// ================= 真·伪3D骑行引擎（canvas） =================
+// 世界坐标 z：0 在镜头脚下，越大越远（消失点）。路面分段、两边景物、
+// 收集物、粒子全部按同一 worldZ 流动，速度与里程/倍速/减速/摇铃一致；
+// 远景只保留插画天空/落日/海面（bg 上半部），路面与两边被流动世界覆盖。
+
+type SpriteKind = "tree-a" | "tree-b" | "tree-blossom" | "tree-pine" | "lamp" | "bench" | "sign" | "bush" | "fence";
+const SPRITE_SRC: Record<SpriteKind, string> = {
+  "tree-a": treeAImg, "tree-b": treeBImg, "tree-blossom": treeBlossomImg,
+  "tree-pine": treePineImg, lamp: lampImg, bench: benchImg, sign: signImg,
+  bush: bushImg, fence: fenceImg,
+};
+// 精灵在镜头脚下（f=1、场景高 540）时的基准高度 px
+const SPRITE_H: Record<SpriteKind, number> = {
+  "tree-a": 472, "tree-b": 452, "tree-blossom": 448, "tree-pine": 462,
+  lamp: 388, bench: 188, sign: 268, bush: 172, fence: 136,
+};
+const TREE_KINDS: SpriteKind[] = ["tree-a", "tree-b", "tree-blossom", "tree-pine"];
+// 每段路线两边主景物权重（种类轮换、左右错落）
+const SCENERY: Array<Array<[SpriteKind, number]>> = [
+  [["tree-a", 0.44], ["tree-b", 0.3], ["tree-blossom", 0.1], ["bush", 0.16]], // 林荫道
+  [["tree-b", 0.3], ["tree-a", 0.18], ["fence", 0.22], ["bush", 0.3]], // 海边长堤
+  [["tree-pine", 0.46], ["tree-a", 0.24], ["tree-b", 0.14], ["bush", 0.16]], // 灯塔坡
+  [["tree-a", 0.34], ["tree-b", 0.22], ["bush", 0.26], ["fence", 0.18]], // 渔村
+  [["tree-blossom", 0.58], ["tree-a", 0.16], ["bush", 0.26]], // 花树隧道
+  [["tree-pine", 0.56], ["tree-a", 0.18], ["bush", 0.14], ["fence", 0.12]], // 星空桥
+  [["tree-blossom", 0.34], ["tree-pine", 0.26], ["tree-a", 0.2], ["bush", 0.2]], // 2027广场
+];
+
+const imgCache = new Map<string, HTMLImageElement>();
+function loadImg(src: string): HTMLImageElement {
+  let img = imgCache.get(src);
+  if (!img) {
+    img = new Image();
+    img.src = src;
+    imgCache.set(src, img);
+  }
+  return img;
+}
+const darkCache = new Map<string, HTMLCanvasElement>();
+/** 夜色版精灵（预渲染靛蓝罩染），绘制时按天色 alpha 叠加。 */
+function darkVersion(src: string, strength: number): HTMLCanvasElement | null {
+  const key = `${src}|${strength}`;
+  const hit = darkCache.get(key);
+  if (hit) return hit;
+  const img = loadImg(src);
+  if (!img.complete || img.naturalWidth === 0) return null;
+  const cv = document.createElement("canvas");
+  cv.width = img.naturalWidth;
+  cv.height = img.naturalHeight;
+  const cx = cv.getContext("2d");
+  if (!cx) return null;
+  cx.drawImage(img, 0, 0);
+  cx.globalCompositeOperation = "source-atop";
+  cx.fillStyle = `rgba(28,36,86,${strength})`;
+  cx.fillRect(0, 0, cv.width, cv.height);
+  darkCache.set(key, cv);
+  return cv;
+}
+
+function hash(n: number, salt: number): number {
+  const x = Math.sin(n * 127.1 + salt * 311.7) * 43758.5453;
+  return x - Math.floor(x);
+}
+function hexRgb(hex: string): [number, number, number] {
+  const v = parseInt(hex.slice(1), 16);
+  return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+}
+function mixColor(a: string, b: string, t: number, alpha = 1): string {
+  const ca = hexRgb(a);
+  const cb = hexRgb(b);
+  const r = Math.round(ca[0] + (cb[0] - ca[0]) * t);
+  const g = Math.round(ca[1] + (cb[1] - ca[1]) * t);
+  const bl = Math.round(ca[2] + (cb[2] - ca[2]) * t);
+  return `rgba(${r},${g},${bl},${alpha})`;
+}
+const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+
+interface SceneryEnt {
+  z: number;
+  side: number;
+  kind: SpriteKind;
+  offset: number;
+  flip: boolean;
+}
+
+function pickScenery(n: number, side: number, chapterIdx: number): SceneryEnt | null {
+  const z = n * GROUP_SPACING;
+  // 路灯左右交替：每 4 组一侧一盏，夜里光圈依次掠过
+  if (n % 4 === (side < 0 ? 0 : 2)) {
+    return { z, side, kind: "lamp", offset: 1.25, flip: side > 0 };
+  }
+  const r = hash(n, side < 0 ? 11 : 23);
+  if (side < 0 && r < 0.055) return { z, side, kind: "bench", offset: 1.52, flip: false };
+  if (r >= 0.055 && r < 0.105) return { z, side, kind: "sign", offset: 1.46, flip: side > 0 };
+  const table = SCENERY[Math.min(chapterIdx, SCENERY.length - 1)] ?? SCENERY[0]!;
+  let acc = 0;
+  let kind: SpriteKind = "tree-a";
+  const roll = hash(n, side < 0 ? 31 : 47);
+  for (const [k, w] of table) {
+    acc += w;
+    if (roll <= acc) { kind = k; break; }
+  }
+  const offset = TREE_KINDS.includes(kind)
+    ? 1.44 + hash(n, side < 0 ? 53 : 67) * 0.3
+    : 1.18 + hash(n, side < 0 ? 59 : 71) * 0.2;
+  return { z, side, kind, offset, flip: hash(n, side < 0 ? 73 : 83) > 0.5 };
+}
+
+function RideCanvas({ simRef, chapter }: { simRef: RefObject<RideSim>; chapter: Chapter }) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const chapterRef = useRef(chapter);
+  chapterRef.current = chapter;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return; // jsdom 等无 canvas 环境直接跳过，逻辑不受影响
+    for (const src of [...Object.values(SPRITE_SRC), bgDuskImg, bgNightImg, riderSprite]) loadImg(src);
+
+    const st = {
+      w: 366, h: 540, dpr: 1,
+      dispZ: simRef.current.worldZ, dark: simRef.current.darkness,
+      lane: simRef.current.lane - 1, lean: 0,
+      time: 0, pedal: 0, last: performance.now(),
+    };
+    const resize = () => {
+      const rect = canvas.getBoundingClientRect();
+      st.w = Math.max(280, rect.width);
+      st.h = Math.max(360, rect.height);
+      st.dpr = Math.min(2, window.devicePixelRatio || 1);
+      canvas.width = Math.round(st.w * st.dpr);
+      canvas.height = Math.round(st.h * st.dpr);
+    };
+    resize();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(resize) : null;
+    ro?.observe(canvas);
+
+    let raf = 0;
+    const frame = (nowMs: number) => {
+      raf = requestAnimationFrame(frame);
+      const dt = Math.min(0.05, Math.max(0.001, (nowMs - st.last) / 1000));
+      st.last = nowMs;
+      const sim = simRef.current;
+      if (sim.worldZ < st.dispZ - 6) st.dispZ = sim.worldZ; // 新一段路重置
+      const speed = sim.paused ? 0 : sim.speed;
+      st.dispZ += speed * dt;
+      st.dispZ += (sim.worldZ - st.dispZ) * Math.min(1, dt * 2.6);
+      st.dark += (sim.darkness - st.dark) * Math.min(1, dt * 1.7);
+      const laneTarget = sim.lane - 1;
+      const lanePrev = st.lane;
+      st.lane += (laneTarget - st.lane) * Math.min(1, dt * 6.5);
+      st.lean = Math.max(-0.16, Math.min(0.16, (st.lane - lanePrev) / Math.max(dt, 0.001) * 0.045));
+      st.time += dt;
+      st.pedal += dt * (sim.paused ? 1.1 : 2.1 + speed * 0.5);
+      draw(ctx, st, sim, chapterRef.current);
+    };
+    raf = requestAnimationFrame(frame);
+    return () => { cancelAnimationFrame(raf); ro?.disconnect(); };
+  }, [simRef]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="jy-canvas"
+      role="img"
+      aria-label="鲸鱼娘沿海边林荫道向前骑行，两边树木路灯向后掠过"
+    />
+  );
+}
+
+interface DrawState {
+  w: number; h: number; dpr: number;
+  dispZ: number; dark: number; lane: number; lean: number;
+  time: number; pedal: number;
+}
+
+function draw(ctx: CanvasRenderingContext2D, st: DrawState, sim: RideSim, chapter: Chapter) {
+  const { w: W, h: H } = st;
+  const d = clamp01(st.dark);
+  const dispZ = st.dispZ;
+  const time = st.time;
+  ctx.setTransform(st.dpr, 0, 0, st.dpr, 0, 0);
+
+  const horizon = H * 0.42;
+  // 轻微弯道：远处路心左右摆，近处不动，不晕
+  const curve = ((Math.sin(dispZ * 0.011) + 0.55 * Math.sin(dispZ * 0.0043 + 1.7)) / 1.55) * W * 0.06;
+  const fOf = (z: number) => 1 / (1 + Math.max(z, -2.6) * 0.14);
+  const yOf = (f: number) => horizon + (H - horizon) * 1.12 * f;
+  const halfOf = (f: number) => W * 0.46 * Math.pow(f, 0.92);
+  const centerOf = (f: number) =>
+    W / 2 + curve * Math.pow(1 - Math.min(f, 1), 2) - st.lane * W * 0.032 * Math.min(f, 1);
+  const xOf = (z: number, offset: number) => {
+    const f = fOf(z);
+    return centerOf(f) + offset * halfOf(f);
+  };
+  const scaleOf = (f: number) => Math.pow(f, 0.95) * (H / 540);
+
+  // ---- 天空远景：插画背景上半部（落日/云/右侧海面），夜图随天色交叉淡化 ----
+  const skyGrad = ctx.createLinearGradient(0, 0, 0, horizon * 1.15);
+  skyGrad.addColorStop(0, mixColor(chapter.sky[0], "#141c48", d));
+  skyGrad.addColorStop(0.62, mixColor(chapter.sky[1], "#3a3568", d));
+  skyGrad.addColorStop(1, mixColor(chapter.sky[2], "#6b4a7a", d));
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  const drawFar = (src: string, alpha: number) => {
+    const img = loadImg(src);
+    if (!img.complete || img.naturalWidth === 0 || alpha <= 0.003) return;
+    // 裁中央上半部：天空+落日+海面+远处林荫汇聚点；近处路面/两边由流动世界覆盖
+    const sx = 55, sy = 150, sw = 610, sh = 640;
+    const destW = W * 1.07;
+    const destH = destW * (sh / sw);
+    const dy = horizon - ((735 - sy) / sh) * destH;
+    const dx = (W - destW) / 2 - curve * 0.35 - st.lane * 6;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.drawImage(img, sx, sy, sw, sh, dx, dy, destW, destH);
+    ctx.restore();
+  };
+  drawFar(bgDuskImg, 1);
+  drawFar(bgNightImg, clamp01((d - 0.2) / 0.48));
+
+  // 地平线雾光：远景与流动地面衔接
+  const haze = ctx.createLinearGradient(0, horizon - 34, 0, horizon + 30);
+  haze.addColorStop(0, "rgba(255,214,170,0)");
+  haze.addColorStop(0.55, `rgba(255,205,165,${0.32 * (1 - d * 0.6)})`);
+  haze.addColorStop(1, "rgba(255,205,165,0)");
+  ctx.fillStyle = haze;
+  ctx.fillRect(0, horizon - 34, W, 64);
+
+  // 星星（夜里渐显）+ 海鸥（傍晚）
+  const starAlpha = clamp01((d - 0.42) * 1.9);
+  if (starAlpha > 0.02) {
+    for (let i = 0; i < 80; i++) {
+      const sx = hash(i, 101) * W;
+      const sy = hash(i, 103) * horizon * 0.82;
+      const tw = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(time * 2.2 + i * 1.7));
+      ctx.fillStyle = `rgba(255,250,220,${starAlpha * tw * 0.9})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 0.7 + hash(i, 107) * 1.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  const gullAlpha = clamp01(1 - d * 1.6) * 0.8;
+  if (gullAlpha > 0.02) {
+    ctx.strokeStyle = `rgba(96,72,96,${gullAlpha})`;
+    ctx.lineWidth = 1.8;
+    ctx.lineCap = "round";
+    for (let i = 0; i < 3; i++) {
+      const gx = (((time * (0.009 + i * 0.0035) + i * 0.37) % 1.3) - 0.15) * W;
+      const gy = H * (0.14 + i * 0.055) + Math.sin(time * 0.9 + i * 2.1) * 6;
+      const span = 11 + i * 3.5;
+      const flap = Math.sin(time * 6 + i * 2.4) * 4.5;
+      ctx.beginPath();
+      ctx.moveTo(gx - span, gy + flap);
+      ctx.quadraticCurveTo(gx - span * 0.4, gy - 4, gx, gy);
+      ctx.quadraticCurveTo(gx + span * 0.4, gy - 4, gx + span, gy + flap);
+      ctx.stroke();
+    }
+  }
+  // 落日余晖 + 远海波光
+  const sunX = W / 2 + curve * 0.5;
+  if (d < 0.85) {
+    const glow = ctx.createRadialGradient(sunX, horizon, 2, sunX, horizon, W * 0.42);
+    glow.addColorStop(0, `rgba(255,214,150,${0.5 * (1 - d)})`);
+    glow.addColorStop(1, "rgba(255,214,150,0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, horizon - W * 0.42, W, W * 0.84);
+  }
+  for (let i = 0; i < 26; i++) {
+    const gx = W * (0.56 + hash(i, 113) * 0.42);
+    const gy = horizon - H * 0.085 + hash(i, 127) * H * 0.08;
+    const len = 5 + hash(i, 131) * 17;
+    const a = Math.max(0, 0.16 + 0.34 * Math.sin(time * 2.6 + i * 2.39)) * (1 - d * 0.35);
+    ctx.strokeStyle = d > 0.55 ? `rgba(188,214,255,${a})` : `rgba(255,220,165,${a})`;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(gx, gy);
+    ctx.lineTo(gx + len, gy);
+    ctx.stroke();
+  }
+
+  // ---- 地面：左草地、右海面+岸边草带（全部随世界流动纹理） ----
+  const groundGrad = ctx.createLinearGradient(0, horizon, 0, H);
+  groundGrad.addColorStop(0, mixColor("#8fbc62", "#2a3a5e", d));
+  groundGrad.addColorStop(1, mixColor("#5f9448", "#1d2a4a", d));
+  ctx.fillStyle = groundGrad;
+  ctx.fillRect(0, horizon, W, H - horizon);
+
+  // 右侧海面（透视多边形，岸线在 offset≈1.58 处汇聚到消失点）
+  const seaGrad = ctx.createLinearGradient(0, horizon, 0, H);
+  seaGrad.addColorStop(0, mixColor("#e8a37c", "#2a3a7a", d));
+  seaGrad.addColorStop(0.25, mixColor(chapter.sea, "#24356e", d * 0.85));
+  seaGrad.addColorStop(1, mixColor("#4a7fc9", "#1a2650", d));
+  ctx.fillStyle = seaGrad;
+  ctx.beginPath();
+  ctx.moveTo(xOf(90, 1.5), horizon + 1);
+  ctx.lineTo(W + 4, horizon + 1);
+  ctx.lineTo(W + 4, H + 4);
+  ctx.lineTo(xOf(-2.6, 1.5), H + 4);
+  ctx.closePath();
+  ctx.fill();
+  // 岸边草带 + 沙色路肩（右）
+  const strip = (offA: number, offB: number, color: string) => {
+    const zs = [90, 42, 22, 12, 6, 2, -2.6];
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    zs.forEach((z, i) => {
+      const x = xOf(z, offA);
+      const y = yOf(fOf(z));
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    [...zs].reverse().forEach((z) => ctx.lineTo(xOf(z, offB), yOf(fOf(z))));
+    ctx.closePath();
+    ctx.fill();
+  };
+  strip(1.16, 1.5, mixColor("#79a856", "#26355c", d));
+  strip(1.0, 1.16, mixColor("#eac79e", "#4a4460", d));
+  strip(-1.16, -1.0, mixColor("#eac79e", "#4a4460", d));
+
+  // 地面流动纹理：草花斑点（左/岸边）+ 海面碎光（右），近快远慢
+  const mStart = Math.floor(dispZ / 3.4);
+  for (let m = mStart + 28; m >= mStart; m--) {
+    for (let k = 0; k < 3; k++) {
+      const z = m * 3.4 + hash(m, 139 + k) * 2.4 - dispZ;
+      if (z < -2 || z > 92) continue;
+      const f = fOf(z);
+      const y = yOf(f);
+      const side = hash(m, 149 + k) > 0.42 ? 1 : -1;
+      const off = 1.1 + hash(m, 151 + k) * 1.65;
+      const x = xOf(z, side * off);
+      if (x < -8 || x > W + 8) continue;
+      if (side > 0 && off > 1.66) {
+        // 海面碎光横线
+        const len = (7 + hash(m, 157 + k) * 20) * f + 2;
+        const a = 0.2 + 0.3 * (0.5 + 0.5 * Math.sin(time * 3 + m * 1.31 + k));
+        ctx.strokeStyle = d > 0.55 ? `rgba(190,216,255,${a})` : `rgba(255,226,175,${a})`;
+        ctx.lineWidth = Math.max(1, 2.2 * f);
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x + len, y);
+        ctx.stroke();
+      } else {
+        const colors = ["#ffb8d1", "#fff3f8", "#ffd166", "#a8d97c"];
+        ctx.fillStyle = mixColor(colors[Math.floor(hash(m, 163 + k) * 4)] ?? "#ffb8d1", "#33406e", d * 0.75, 0.85);
+        ctx.beginPath();
+        ctx.ellipse(x, y, Math.max(0.9, 5.2 * f), Math.max(0.6, 2.8 * f), 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // ---- 路面：透视分段滚动（明暗带/路边线/车道虚线/铺装纹理） ----
+  const SEG = GROUP_SPACING / 2;
+  const bandStart = Math.floor((dispZ - 3) / SEG);
+  const roadA = mixColor("#e2a26c", "#4d4764", d);
+  const roadB = mixColor("#d18c59", "#423d58", d);
+  for (let i = bandStart + 24; i >= bandStart; i--) {
+    const zFar = (i + 1) * SEG - dispZ;
+    const zNear = i * SEG - dispZ;
+    if (zFar < -2.4) continue;
+    const fFar = fOf(zFar);
+    const fNear = fOf(zNear);
+    const yFar = yOf(fFar);
+    const yNear = yOf(fNear);
+    const quad = (offL: number, offR: number, color: string, skew = 0) => {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(xOf(zFar, offL), yFar);
+      ctx.lineTo(xOf(zFar, offR), yFar);
+      ctx.lineTo(xOf(zNear, offR) + skew * halfOf(fNear), yNear);
+      ctx.lineTo(xOf(zNear, offL) + skew * halfOf(fNear), yNear);
+      ctx.closePath();
+      ctx.fill();
+    };
+    // 两侧草地明暗带同速流动（近快远慢的地面参照）
+    if (((i % 2) + 2) % 2 === 0) {
+      quad(-3.2, -1.16, mixColor("#7cab52", "#24345a", d, 0.5));
+      quad(1.16, 1.5, mixColor("#7cab52", "#24345a", d, 0.5));
+    }
+    quad(-1, 1, i % 2 === 0 ? roadA : roadB);
+    // 树影横扫带（每 5 段一道斜影，流动感强）
+    if (((i % 5) + 5) % 5 === 2) {
+      quad(-1, 1, `rgba(70,52,96,${0.1 * (1 - d * 0.5)})`, 0.14);
+    }
+    // 路边线
+    const edge = mixColor("#fff3d9", "#9791b8", d, 0.92);
+    quad(-1, -0.955, edge);
+    quad(0.955, 1, edge);
+    // 车道虚线（隔段出现，向镜头流动）
+    if (((i % 2) + 2) % 2 === 0) {
+      const dash = mixColor("#fff8e6", "#d5cfee", d, 0.88);
+      quad(-1 / 3 - 0.022, -1 / 3 + 0.022, dash);
+      quad(1 / 3 - 0.022, 1 / 3 + 0.022, dash);
+    }
+    // 铺装横缝 + 路面斑点纹理
+    ctx.strokeStyle = `rgba(120,72,60,${0.16 * (1 - d * 0.4)})`;
+    ctx.lineWidth = Math.max(0.6, 1.6 * fFar);
+    ctx.beginPath();
+    ctx.moveTo(xOf(zFar, -1), yFar);
+    ctx.lineTo(xOf(zFar, 1), yFar);
+    ctx.stroke();
+    for (let k = 0; k < 3; k++) {
+      const z = zNear + hash(i, 167 + k) * SEG;
+      const f = fOf(z);
+      const x = xOf(z, -0.88 + hash(i, 173 + k) * 1.76);
+      ctx.fillStyle = `rgba(255,236,205,${0.14 * (1 - d * 0.5)})`;
+      ctx.beginPath();
+      ctx.ellipse(x, yOf(f), Math.max(0.7, 4.2 * f), Math.max(0.4, 1.7 * f), 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // ---- 两边景物清单（确定性生成，左右错落） ----
+  const ents: SceneryEnt[] = [];
+  const nStart = Math.floor((dispZ - 4) / GROUP_SPACING);
+  for (let n = nStart; n <= nStart + 13; n++) {
+    for (const side of [-1, 1]) {
+      const ent = pickScenery(n, side, sim.chapterIdx);
+      if (ent) ents.push({ ...ent, z: ent.z - dispZ });
+      // 低矮景物（花丛/栅栏）错半组间距补上，近处掠过感更密
+      if (hash(n, side < 0 ? 179 : 181) < 0.82) {
+        const lowKind: SpriteKind = side > 0
+          ? (hash(n, 191) < 0.52 ? "fence" : "bush")
+          : (hash(n, 193) < 0.78 ? "bush" : "fence");
+        ents.push({
+          z: n * GROUP_SPACING + GROUP_SPACING / 2 - dispZ,
+          side, kind: lowKind,
+          offset: 1.15 + hash(n, side < 0 ? 197 : 199) * 0.15,
+          flip: hash(n, side < 0 ? 211 : 223) > 0.5,
+        });
+      }
+    }
+  }
+  const visibleEnts = ents.filter((e) => e.z > -2.2 && e.z < 96);
+
+  // 树影扫路面 + 路灯光池（先于精灵，压在路面上）
+  for (const e of visibleEnts) {
+    const f = fOf(e.z);
+    const baseY = yOf(f);
+    const x = xOf(e.z, e.side * e.offset);
+    if (TREE_KINDS.includes(e.kind) && e.z < 42) {
+      const fNear = fOf(e.z - 5.5);
+      ctx.fillStyle = `rgba(66,50,96,${0.17 * (1 - d * 0.55) * clamp01(1 - e.z / 46)})`;
+      ctx.beginPath();
+      ctx.moveTo(x - halfOf(f) * 0.1, baseY);
+      ctx.lineTo(x + halfOf(f) * 0.1, baseY);
+      ctx.lineTo(x - e.side * halfOf(fNear) * 0.72, yOf(fNear));
+      ctx.lineTo(x - e.side * halfOf(fNear) * 1.12, yOf(fNear));
+      ctx.closePath();
+      ctx.fill();
+    }
+    if (e.kind === "lamp" && d > 0.18) {
+      const rx = halfOf(f) * 0.62;
+      const pool = ctx.createRadialGradient(x - e.side * halfOf(f) * 0.3, baseY, 1, x - e.side * halfOf(f) * 0.3, baseY, rx);
+      pool.addColorStop(0, `rgba(255,206,130,${0.34 * d})`);
+      pool.addColorStop(1, "rgba(255,206,130,0)");
+      ctx.save();
+      ctx.translate(x - e.side * halfOf(f) * 0.3, baseY);
+      ctx.scale(1, 0.24);
+      ctx.translate(-(x - e.side * halfOf(f) * 0.3), -baseY);
+      ctx.fillStyle = pool;
+      ctx.beginPath();
+      ctx.arc(x - e.side * halfOf(f) * 0.3, baseY, rx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // ---- 画家排序：景物 + 收集物 + 鲸鱼娘（远→近） ----
+  type Drawable =
+    | { z: number; kind: "ent"; ent: SceneryEnt }
+    | { z: number; kind: "item"; item: RideItem }
+    | { z: number; kind: "rider" };
+  const sortKey = (dr: Drawable) =>
+    dr.kind === "ent" && dr.z < RIDER_Z ? RIDER_Z + 0.1 + (RIDER_Z - dr.z) * 0.01 : dr.z;
+  const drawables: Drawable[] = [
+    ...visibleEnts.map((ent) => ({ z: ent.z, kind: "ent" as const, ent })),
+    ...sim.items
+      .map((item) => ({ z: item.wz - dispZ, kind: "item" as const, item }))
+      .filter((x) => x.z > -2 && x.z < 72),
+    { z: RIDER_Z, kind: "rider" as const },
+  ].sort((a, b) => sortKey(b) - sortKey(a));
+
+  const drawSprite = (src: string, cx: number, baseY: number, height: number, flip: boolean, darkAlpha: number, strength = 0.62) => {
+    const img = loadImg(src);
+    if (!img.complete || img.naturalWidth === 0) return;
+    const width = height * (img.naturalWidth / img.naturalHeight);
+    ctx.save();
+    if (flip) {
+      ctx.translate(cx, 0);
+      ctx.scale(-1, 1);
+      ctx.translate(-cx, 0);
+    }
+    ctx.drawImage(img, cx - width / 2, baseY - height, width, height);
+    if (darkAlpha > 0.02) {
+      const dark = darkVersion(src, strength);
+      if (dark) {
+        ctx.globalAlpha = darkAlpha;
+        ctx.drawImage(dark, cx - width / 2, baseY - height, width, height);
+        ctx.globalAlpha = 1;
+      }
+    }
+    ctx.restore();
+  };
+
+  for (const dr of drawables) {
+    if (dr.kind === "ent") {
+      const e = dr.ent;
+      const f = fOf(e.z);
+      const baseY = yOf(f);
+      const x = xOf(e.z, e.side * e.offset);
+      const height = SPRITE_H[e.kind] * scaleOf(f);
+      if (x < -height || x > W + height) continue;
+      // 脚下小影子
+      ctx.fillStyle = `rgba(66,50,96,${0.2 * (1 - d * 0.4)})`;
+      ctx.beginPath();
+      ctx.ellipse(x, baseY, height * 0.2, Math.max(1, height * 0.035), 0, 0, Math.PI * 2);
+      ctx.fill();
+      drawSprite(SPRITE_SRC[e.kind], x, baseY, height, e.flip, d * 0.82);
+      if (e.kind === "lamp") {
+        // 灯头光圈：夜里依次掠过
+        const headY = baseY - height * 0.93;
+        const r = Math.max(6, 105 * scaleOf(f)) * (0.4 + d * 0.85);
+        const glow = ctx.createRadialGradient(x, headY, 1, x, headY, r);
+        glow.addColorStop(0, `rgba(255,226,160,${0.24 + 0.52 * d})`);
+        glow.addColorStop(0.35, `rgba(255,205,130,${0.1 + 0.26 * d})`);
+        glow.addColorStop(1, "rgba(255,205,130,0)");
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(x, headY, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (dr.kind === "item") {
+      drawItem(ctx, dr.item, dr.z, { W, H, d, time, fOf, yOf, xOf, scaleOf });
+    } else {
+      drawRider(ctx, st, sim, { W, H, d, fOf, yOf, xOf });
+    }
+  }
+
+  // ---- 空气粒子：花瓣（傍晚飘）/ 萤火虫（夜里向后飘），与世界同速 ----
+  for (let i = 0; i < 24; i++) {
+    const cycle = 66;
+    const z = (((hash(i, 227) * cycle - dispZ * 0.94) % cycle) + cycle) % cycle - 2;
+    const f = fOf(z);
+    const offset = -1.65 + hash(i, 229) * 3.3;
+    const x = xOf(z, offset) + Math.sin(time * 1.6 + i * 2.3) * 9 * f;
+    const y = yOf(f) - (0.16 + hash(i, 233) * 0.8) * halfOf(f) * 0.95 + Math.sin(time * 2.1 + i * 1.9) * 5 * f;
+    if (d < 0.72) {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(time * 1.8 + i);
+      ctx.fillStyle = `rgba(255,184,209,${0.8 * (1 - d)})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, Math.max(1, 4.6 * f), Math.max(0.7, 2.8 * f), 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    if (d > 0.3) {
+      const pulse = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(time * 3.1 + i * 2.7));
+      const r = Math.max(1.1, 3.4 * f);
+      const glow = ctx.createRadialGradient(x, y, 0, x, y, r * 4);
+      glow.addColorStop(0, `rgba(253,255,184,${0.85 * d * pulse})`);
+      glow.addColorStop(1, "rgba(190,242,100,0)");
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(x, y, r * 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // 倍速/摇铃加速时的边缘风速线（克制，不晕）
+  if (!sim.paused && sim.speed > 13) {
+    ctx.strokeStyle = `rgba(255,248,232,${Math.min(0.3, (sim.speed - 13) * 0.012)})`;
+    ctx.lineWidth = 2;
+    ctx.lineCap = "round";
+    for (let i = 0; i < 10; i++) {
+      const side = i % 2 === 0 ? -1 : 1;
+      const yy = ((hash(i, 239) * H + dispZ * 26) % H);
+      const xx = side < 0 ? W * 0.04 : W * 0.96;
+      ctx.beginPath();
+      ctx.moveTo(xx, yy);
+      ctx.lineTo(xx - side * W * 0.05, yy + H * 0.045);
+      ctx.stroke();
+    }
+  }
+}
+
+interface Proj {
+  W: number; H: number; d: number; time: number;
+  fOf: (z: number) => number;
+  yOf: (f: number) => number;
+  xOf: (z: number, offset: number) => number;
+  scaleOf: (f: number) => number;
+}
+
+const ORB_COLORS: Record<Currency, [string, string, string]> = {
+  glow: ["#fff6d8", "#ffb37e", "#ff8fab"],
+  shell: ["#ffffff", "#ffd9e8", "#f2a7c3"],
+  petal: ["#fff0f5", "#ffb8d1", "#ff8fab"],
+  star: ["#fffbe0", "#ffe08a", "#f2b04e"],
+};
+
+function drawItem(ctx: CanvasRenderingContext2D, item: RideItem, z: number, p: Proj) {
+  const f = p.fOf(z);
+  const s = p.scaleOf(f);
+  const laneOff = (item.lane - 1) * 0.58;
+  const x = p.xOf(z, laneOff);
+  const baseY = p.yOf(f);
+  const bob = Math.sin(p.time * 3.2 + item.id * 1.37) * 3.2 * Math.max(s, 0.25);
+  // 地面影子
+  ctx.fillStyle = `rgba(66,50,96,${0.18 * (1 - p.d * 0.35)})`;
+  ctx.beginPath();
+  ctx.ellipse(x, baseY, Math.max(2, 17 * s), Math.max(1, 4.4 * s), 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (item.kind === "collect" && item.cur) {
+    const r = Math.max(3.5, 22 * s);
+    const cy = baseY - 30 * s - r * 0.4 + bob;
+    const [c0, c1, c2] = ORB_COLORS[item.cur];
+    const glow = ctx.createRadialGradient(x, cy, 1, x, cy, r * 2.7);
+    glow.addColorStop(0, "rgba(255,226,170,0.55)");
+    glow.addColorStop(1, "rgba(255,226,170,0)");
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(x, cy, r * 2.7, 0, Math.PI * 2);
+    ctx.fill();
+    const orb = ctx.createRadialGradient(x - r * 0.35, cy - r * 0.35, r * 0.15, x, cy, r);
+    orb.addColorStop(0, c0);
+    orb.addColorStop(0.58, c1);
+    orb.addColorStop(1, c2);
+    ctx.fillStyle = orb;
+    ctx.beginPath();
+    ctx.arc(x, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.92)";
+    ctx.lineWidth = Math.max(0.8, r * 0.09);
+    ctx.stroke();
+    drawOrbIcon(ctx, item.cur, x, cy, r * 0.58);
+  } else if (item.kind === "secret") {
+    // 秘密小路口：路边木牌 + 光圈 + 浮动星光，任何车道经过都遇见
+    const sideOff = laneOff + (item.lane === 0 ? -0.66 : 0.66);
+    const sx = p.xOf(z, sideOff);
+    const ringR = Math.max(4, 34 * s);
+    ctx.strokeStyle = `rgba(160,216,255,${0.55 + 0.3 * Math.sin(p.time * 4)})`;
+    ctx.lineWidth = Math.max(1, 3 * s);
+    ctx.beginPath();
+    ctx.ellipse(x, baseY, ringR, ringR * 0.3, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    const img = loadImg(signImg);
+    if (img.complete && img.naturalWidth > 0) {
+      const height = 250 * s;
+      const width = height * (img.naturalWidth / img.naturalHeight);
+      ctx.drawImage(img, sx - width / 2, baseY - height, width, height);
+      const dark = darkVersion(signImg, 0.62);
+      if (dark && p.d > 0.02) {
+        ctx.save();
+        ctx.globalAlpha = p.d * 0.82;
+        ctx.drawImage(dark, sx - width / 2, baseY - height, width, height);
+        ctx.restore();
+      }
+    }
+    for (let i = 0; i < 5; i++) {
+      const a = p.time * 2.4 + i * (Math.PI * 2 / 5);
+      const px = sx + Math.cos(a) * 30 * s;
+      const py = baseY - 150 * s + Math.sin(a) * 34 * s;
+      drawSparkle(ctx, px, py, Math.max(2, 8 * s), "rgba(190,228,255,0.95)");
+    }
+    drawSparkle(ctx, x, baseY - 64 * s + bob, Math.max(3, 13 * s), "rgba(255,240,190,0.98)");
+  } else if (item.kind === "firefly") {
+    const cy = baseY - 34 * s + bob * 1.6;
+    const r = Math.max(2, 8.5 * s);
+    const pulse = 0.7 + 0.3 * Math.sin(p.time * 5 + item.id);
+    const glow = ctx.createRadialGradient(x, cy, 0, x, cy, r * 3.6);
+    glow.addColorStop(0, `rgba(253,255,184,${0.95 * pulse})`);
+    glow.addColorStop(0.4, `rgba(217,249,157,${0.5 * pulse})`);
+    glow.addColorStop(1, "rgba(190,242,100,0)");
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(x, cy, r * 3.6, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (item.kind === "puddle") {
+    const rx = Math.max(4, 42 * s);
+    const grad = ctx.createRadialGradient(x - rx * 0.3, baseY - rx * 0.08, 1, x, baseY, rx);
+    grad.addColorStop(0, mixColor("#ffe3c2", "#8fb6e8", p.d, 0.92));
+    grad.addColorStop(0.55, mixColor("#9ec9ee", "#4a6fb8", p.d, 0.85));
+    grad.addColorStop(1, mixColor("#6d9fd8", "#33498a", p.d, 0.8));
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.ellipse(x, baseY, rx, rx * 0.27, 0, 0, Math.PI * 2);
+    ctx.fill();
+    const ripple = (p.time * 0.7 + item.id * 0.23) % 1;
+    ctx.strokeStyle = `rgba(255,255,255,${0.5 * (1 - ripple)})`;
+    ctx.lineWidth = Math.max(0.7, 1.8 * s);
+    ctx.beginPath();
+    ctx.ellipse(x, baseY, rx * ripple, rx * 0.27 * ripple, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  } else {
+    // 小石子
+    const r = Math.max(2.5, 19 * s);
+    const grad = ctx.createRadialGradient(x - r * 0.35, baseY - r * 0.75, r * 0.15, x, baseY - r * 0.4, r * 1.15);
+    grad.addColorStop(0, mixColor("#efe8de", "#8f8ab0", p.d));
+    grad.addColorStop(0.6, mixColor("#c0b2a2", "#5d5878", p.d));
+    grad.addColorStop(1, mixColor("#96887a", "#423d58", p.d));
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(x - r, baseY);
+    ctx.quadraticCurveTo(x - r * 1.05, baseY - r * 0.95, x - r * 0.3, baseY - r * 1.08);
+    ctx.quadraticCurveTo(x + r * 0.55, baseY - r * 1.2, x + r * 0.95, baseY - r * 0.55);
+    ctx.quadraticCurveTo(x + r * 1.08, baseY - r * 0.1, x + r * 0.8, baseY);
+    ctx.closePath();
+    ctx.fill();
+  }
+}
+
+function drawSparkle(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, color: string) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x, y - r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.quadraticCurveTo(x, y, x, y + r);
+  ctx.quadraticCurveTo(x, y, x - r, y);
+  ctx.quadraticCurveTo(x, y, x, y - r);
+  ctx.fill();
+}
+
+function drawOrbIcon(ctx: CanvasRenderingContext2D, cur: Currency, x: number, y: number, r: number) {
+  ctx.save();
+  ctx.fillStyle = "rgba(255,255,255,0.95)";
+  ctx.strokeStyle = "rgba(255,255,255,0.95)";
+  if (cur === "star") {
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const a = -Math.PI / 2 + i * Math.PI / 5;
+      const rr = i % 2 === 0 ? r : r * 0.46;
+      const px = x + Math.cos(a) * rr;
+      const py = y + Math.sin(a) * rr;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+  } else if (cur === "glow") {
+    ctx.beginPath();
+    ctx.arc(x, y + r * 0.28, r * 0.52, Math.PI, 0);
+    ctx.fill();
+    ctx.lineWidth = Math.max(1, r * 0.14);
+    ctx.lineCap = "round";
+    for (let i = 0; i < 5; i++) {
+      const a = Math.PI + (i / 4) * Math.PI;
+      ctx.beginPath();
+      ctx.moveTo(x + Math.cos(a) * r * 0.72, y + r * 0.28 + Math.sin(a) * r * 0.72);
+      ctx.lineTo(x + Math.cos(a) * r * 0.98, y + r * 0.28 + Math.sin(a) * r * 0.98);
+      ctx.stroke();
+    }
+  } else if (cur === "petal") {
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * Math.PI * 2 - Math.PI / 2;
+      ctx.beginPath();
+      ctx.ellipse(x + Math.cos(a) * r * 0.48, y + Math.sin(a) * r * 0.48, r * 0.42, r * 0.3, a, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = "#ffd166";
+    ctx.beginPath();
+    ctx.arc(x, y, r * 0.3, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // 贝壳：扇形 + 放射纹
+    ctx.beginPath();
+    ctx.moveTo(x, y + r * 0.75);
+    ctx.arc(x, y + r * 0.75, r * 1.05, Math.PI * 1.08, Math.PI * 1.92);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = "rgba(242,167,195,0.9)";
+    ctx.lineWidth = Math.max(0.8, r * 0.12);
+    for (let i = 0; i < 5; i++) {
+      const a = Math.PI * (1.14 + i * 0.18);
+      ctx.beginPath();
+      ctx.moveTo(x, y + r * 0.75);
+      ctx.lineTo(x + Math.cos(a) * r * 1.0, y + r * 0.75 + Math.sin(a) * r * 1.0);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+function drawRider(
+  ctx: CanvasRenderingContext2D,
+  st: DrawState,
+  sim: RideSim,
+  p: { W: number; H: number; d: number; fOf: (z: number) => number; yOf: (f: number) => number; xOf: (z: number, o: number) => number },
+) {
+  const f = p.fOf(RIDER_Z);
+  const baseY = p.yOf(f);
+  const x = p.xOf(RIDER_Z, st.lane * 0.58);
+  const height = p.H * 0.325;
+  const img = loadImg(riderSprite);
+  const width = img.complete && img.naturalWidth > 0
+    ? height * (img.naturalWidth / img.naturalHeight)
+    : height * 0.87;
+  const speedFactor = sim.paused ? 0.25 : Math.min(1.4, 0.45 + sim.speed / 11);
+  const bob = Math.sin(st.pedal * Math.PI * 2) * 4.2 * speedFactor;
+  const sway = Math.sin(st.pedal * Math.PI) * 0.012 * speedFactor;
+
+  // 长影子（向左下拖，傍晚最长，夜里变淡）
+  ctx.save();
+  ctx.translate(x - width * 0.16, baseY + 4);
+  ctx.rotate(0.1);
+  const shadow = ctx.createRadialGradient(0, 0, 2, 0, 0, width * 0.72);
+  shadow.addColorStop(0, `rgba(70,48,86,${0.42 - p.d * 0.18})`);
+  shadow.addColorStop(1, "rgba(70,48,86,0)");
+  ctx.fillStyle = shadow;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, width * 0.72, height * 0.075, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // 车灯光锥（向前方路面投，夜里最亮，摇铃时脉冲）
+  const bellPulse = sim.bellAt > 0 && Date.now() - sim.bellAt < 2500
+    ? 1 + 0.35 * Math.sin(Date.now() / 90)
+    : 1;
+  const lampX = x + width * 0.3;
+  const lampY = baseY - height * 0.42 + bob;
+  const coneAlpha = (0.1 + p.d * 0.5) * bellPulse;
+  const cone = ctx.createLinearGradient(lampX, lampY, x, p.H * 0.5);
+  cone.addColorStop(0, `rgba(255,232,170,${coneAlpha})`);
+  cone.addColorStop(1, "rgba(255,232,170,0)");
+  ctx.fillStyle = cone;
+  ctx.beginPath();
+  ctx.moveTo(lampX, lampY);
+  ctx.lineTo(x - width * 0.52, p.H * 0.52);
+  ctx.lineTo(x + width * 0.72, p.H * 0.52);
+  ctx.closePath();
+  ctx.fill();
+  const lampGlow = ctx.createRadialGradient(lampX, lampY, 1, lampX, lampY, width * 0.62 * bellPulse);
+  lampGlow.addColorStop(0, `rgba(255,238,190,${0.28 + p.d * 0.5})`);
+  lampGlow.addColorStop(1, "rgba(255,238,190,0)");
+  ctx.fillStyle = lampGlow;
+  ctx.beginPath();
+  ctx.arc(lampX, lampY, width * 0.62 * bellPulse, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (!img.complete || img.naturalWidth === 0) return;
+  ctx.save();
+  ctx.translate(x, baseY + bob);
+  ctx.rotate(st.lean + sway);
+  ctx.drawImage(img, -width / 2, -height, width, height);
+  if (p.d > 0.02) {
+    const dark = darkVersion(riderSprite, 0.5);
+    if (dark) {
+      ctx.globalAlpha = p.d * 0.55;
+      ctx.drawImage(dark, -width / 2, -height, width, height);
+      ctx.globalAlpha = 1;
+    }
+  }
+  ctx.restore();
 }
