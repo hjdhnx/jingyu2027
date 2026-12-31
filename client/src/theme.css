@@ -225,8 +225,12 @@ button:disabled { opacity: 0.45; cursor: default; }
 }
 
 /* 骑行：伪3D canvas 世界 + HUD */
-.jy-ride { display: flex; flex-direction: column; gap: 8px; }
-.jy-ride-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.jy-ride { position: fixed; inset: 0; z-index: 20; overflow: hidden; background: #2a2440; }
+.jy-ride-head { position: absolute; left: 10px; right: 10px; top: calc(10px + env(safe-area-inset-top)); z-index: 8;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; pointer-events: none;
+  background: rgba(255,248,238,.72); backdrop-filter: blur(8px); border-radius: 999px; padding: 6px 12px 6px 6px;
+  box-shadow: 0 6px 20px rgba(90,50,70,.25); }
+.jy-ride-head button { pointer-events: auto; border-radius: 999px; padding: 7px 12px; }
 .jy-ride-title { display: flex; flex-direction: column; }
 .jy-ride-title small { color: var(--dim); }
 .jy-comfort { display: flex; align-items: center; gap: 6px; font-size: 13px; margin-left: auto; }
@@ -240,7 +244,8 @@ button:disabled { opacity: 0.45; cursor: default; }
 }
 .jy-ride-collected { display: flex; gap: 8px; font-size: 13px; }
 .jy-progress {
-  position: relative; height: 12px; border-radius: 999px;
+  position: absolute; left: 14px; right: 14px; top: calc(72px + env(safe-area-inset-top)); z-index: 8;
+  height: 10px; border-radius: 999px;
   background: rgba(255,255,255,.8); border: 1px solid var(--border);
 }
 .jy-progress > div {
@@ -251,11 +256,8 @@ button:disabled { opacity: 0.45; cursor: default; }
 .jy-progress-bike { position: absolute; top: -11px; transform: translateX(-50%); font-size: 18px; }
 
 .jy-scene {
-  position: relative; height: min(66dvh, 600px); min-height: 440px;
-  border-radius: 26px; overflow: hidden;
-  border: 2px solid rgba(255, 253, 248, 0.9);
-  box-shadow: 0 14px 36px rgba(160, 90, 80, 0.28);
-  touch-action: pan-y; user-select: none; background: #f7cfa8;
+  position: absolute; inset: 0; overflow: hidden;
+  touch-action: none; user-select: none; background: #f7cfa8;
 }
 /* 骑行 v1.0.1：真·伪3D canvas 世界（路面/景物/收集物/鲸鱼娘同速流动） */
 .jy-canvas {
@@ -267,7 +269,7 @@ button:disabled { opacity: 0.45; cursor: default; }
   border: 2px solid rgba(255,253,248,.9); box-shadow: var(--shadow); flex: none;
 }
 .jy-rider-decor {
-  position: absolute; left: 10px; top: 10px; z-index: 6;
+  position: absolute; left: 10px; top: calc(96px + env(safe-area-inset-top)); z-index: 6;
   font-size: 17px; letter-spacing: 2px; white-space: nowrap; pointer-events: none;
   background: rgba(255,253,248,.85); padding: 2px 9px; border-radius: 999px;
 }
@@ -276,17 +278,18 @@ button:disabled { opacity: 0.45; cursor: default; }
   font-size: 24px; pointer-events: none; transition: left 0.3s ease;
 }
 .jy-ride-toast {
-  position: absolute; left: 50%; top: 12px; transform: translateX(-50%); z-index: 6;
+  position: absolute; left: 50%; top: calc(96px + env(safe-area-inset-top)); transform: translateX(-50%); z-index: 6;
   background: rgba(93,58,72,.88); color: #fff3e2; padding: 7px 14px; border-radius: 999px;
   font-size: 13px; white-space: nowrap; max-width: 94%;
 }
 .jy-ride-hint {
-  position: absolute; left: 50%; bottom: 8px; transform: translateX(-50%); margin: 0; z-index: 6;
+  position: absolute; left: 50%; bottom: calc(86px + env(safe-area-inset-bottom)); transform: translateX(-50%); margin: 0; z-index: 6;
   text-align: center; font-size: 12px; color: #7a5262; white-space: nowrap;
   background: rgba(255,253,248,.78); padding: 4px 12px; border-radius: 999px;
   max-width: 96%; overflow: hidden; text-overflow: ellipsis;
 }
-.jy-ride-controls { display: flex; gap: 10px; }
+.jy-ride-controls { position: absolute; left: 12px; right: 12px; bottom: calc(14px + env(safe-area-inset-bottom)); z-index: 8; display: flex; gap: 10px; }
+.jy-ride-controls button { background: rgba(255,248,238,.82); backdrop-filter: blur(8px); border-radius: 999px; box-shadow: 0 6px 18px rgba(90,50,70,.28); }
 .jy-ride-controls button { flex: 1; padding: 15px 2px; font-size: 14px; white-space: nowrap; font-weight: 700; touch-action: none; user-select: none; -webkit-user-select: none; }
 .jy-ride-controls button.jy-hold-active { background: linear-gradient(135deg, #ffb3c8, #ffd9a0); color: #7a3b4f; transform: scale(0.97); }
 .jy-scene { touch-action: none; user-select: none; -webkit-user-select: none; }
@@ -294,7 +297,6 @@ button:disabled { opacity: 0.45; cursor: default; }
 @media (max-width: 420px) {
   .jy-title { font-size: 36px; }
   .jy-comfort-bar { width: 52px; }
-  .jy-scene { min-height: 420px; }
 }
 
 .jy-cur-dot.small { width: 14px; height: 14px; display: inline-block; vertical-align: -2px; margin-right: 3px; }

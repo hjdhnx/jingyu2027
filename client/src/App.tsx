@@ -30,6 +30,9 @@ import benchImg from "./assets/bench.webp";
 import signImg from "./assets/sign.webp";
 import bushImg from "./assets/bush.webp";
 import fenceImg from "./assets/fence.webp";
+import skyDuskImg from "./assets/sky-dusk.webp";
+import skyNightImg from "./assets/sky-night.webp";
+import fgFlowersImg from "./assets/fg-flowers.webp";
 
 type Screen = "home" | "ride" | "album" | "decor" | "wish";
 
@@ -668,7 +671,7 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
             <h2>🐳 鲸遇 v{VERSION} · 遇见2027</h2>
             <p>傍晚，海边，骑单车。鲸鱼娘沿着两旁有树的海边小路，骑向 2027。</p>
             <ul>
-              <li>🚲 v1.0.2 鲸鱼娘真骑起来了：双脚交替踩踏板、车轮辐条真转动、头发裙摆鲸尾随风飘，摇铃加速时踩踏和轮转一起变快；长按屏幕或「长按加速」键还能持续加速，松开慢慢回到正常速度</li>
+              <li>🚲 v1.0.2 鲸鱼娘真骑起来了：双脚交替踩踏板、车轮辐条真转动、头发裙摆鲸尾随风飘，摇铃加速时踩踏和轮转一起变快；长按屏幕或「长按加速」键还能持续加速，松开慢慢回到正常速度；骑行场景全屏沉浸升级：巨型晚霞积云、前景花丛从镜头边掠过、树影光斑流动</li>
               <li>🌅 真·向前骑行：路面、树影、路灯、花丛从远处迎面掠过，夜里路灯光圈依次亮起、萤火虫向后飘</li>
               <li>🚲 7 段路线：林荫道 → 海边长堤 → 灯塔坡 → 渔村 → 花树隧道 → 星空桥 → 2027广场</li>
               <li>🌇 左右换道收集晚霞光点、贝壳、花瓣、星星；水洼石子只轻轻减速，绝不失败</li>
@@ -1072,7 +1075,7 @@ function RideCanvas({ simRef, chapter }: { simRef: RefObject<RideSim>; chapter: 
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return; // jsdom 等无 canvas 环境直接跳过，逻辑不受影响
-    for (const src of [...Object.values(SPRITE_SRC), bgDuskImg, bgNightImg, ...RIDER_FRAMES]) loadImg(src);
+    for (const src of [...Object.values(SPRITE_SRC), bgDuskImg, bgNightImg, skyDuskImg, skyNightImg, fgFlowersImg, ...RIDER_FRAMES]) loadImg(src);
 
     const st = {
       w: 366, h: 540, dpr: 1,
@@ -1137,8 +1140,15 @@ function draw(ctx: CanvasRenderingContext2D, st: DrawState, sim: RideSim, chapte
   const dispZ = st.dispZ;
   const time = st.time;
   ctx.setTransform(st.dpr, 0, 0, st.dpr, 0, 0);
+  // 镜头感：呼吸浮动+微摆+换道跟随倾斜；长按加速轻微前压（推近）
+  const boost = sim.holdBoost ?? 1;
+  const camScale = 1.015 + (boost - 1) * 0.035;
+  ctx.translate(W / 2 + Math.sin(time * 0.7) * 2.2, H * 0.72 + Math.sin(time * 0.95) * 2.6);
+  ctx.rotate(st.lean * 0.12 + Math.sin(time * 0.55) * 0.0022);
+  ctx.scale(camScale, camScale);
+  ctx.translate(-W / 2, -H * 0.72);
 
-  const horizon = H * 0.42;
+  const horizon = H * 0.47;
   // 轻微弯道：远处路心左右摆，近处不动，不晕
   const curve = ((Math.sin(dispZ * 0.011) + 0.55 * Math.sin(dispZ * 0.0043 + 1.7)) / 1.55) * W * 0.06;
   const fOf = (z: number) => 1 / (1 + Math.max(z, -2.6) * 0.14);
@@ -1163,19 +1173,19 @@ function draw(ctx: CanvasRenderingContext2D, st: DrawState, sim: RideSim, chapte
   const drawFar = (src: string, alpha: number) => {
     const img = loadImg(src);
     if (!img.complete || img.naturalWidth === 0 || alpha <= 0.003) return;
-    // 裁中央上半部：天空+落日+海面+远处林荫汇聚点；近处路面/两边由流动世界覆盖
-    const sx = 55, sy = 150, sw = 610, sh = 640;
-    const destW = W * 1.07;
-    const destH = destW * (sh / sw);
-    const dy = horizon - ((735 - sy) / sh) * destH;
-    const dx = (W - destW) / 2 - curve * 0.35 - st.lane * 6;
+    // 全幅远景插画：巨型积云天空占上半屏+远海/远山/灯塔；近处路面/两边由流动世界覆盖。
+    // 远景视差极慢（curve/lane 只带一点），与近景 rushing 拉开纵深。
+    const destW = W * 1.12;
+    const destH = destW * (img.naturalHeight / img.naturalWidth);
+    const dx = (W - destW) / 2 - curve * 0.3 - st.lane * 5;
+    const dy = horizon - destH * 0.62;
     ctx.save();
     ctx.globalAlpha = alpha;
-    ctx.drawImage(img, sx, sy, sw, sh, dx, dy, destW, destH);
+    ctx.drawImage(img, dx, dy, destW, destH);
     ctx.restore();
   };
-  drawFar(bgDuskImg, 1);
-  drawFar(bgNightImg, clamp01((d - 0.2) / 0.48));
+  drawFar(skyDuskImg, 1);
+  drawFar(skyNightImg, clamp01((d - 0.2) / 0.48));
 
   // 地平线雾光：远景与流动地面衔接
   const haze = ctx.createLinearGradient(0, horizon - 34, 0, horizon + 30);
@@ -1239,8 +1249,8 @@ function draw(ctx: CanvasRenderingContext2D, st: DrawState, sim: RideSim, chapte
 
   // ---- 地面：左草地、右海面+岸边草带（全部随世界流动纹理） ----
   const groundGrad = ctx.createLinearGradient(0, horizon, 0, H);
-  groundGrad.addColorStop(0, mixColor("#8fbc62", "#2a3a5e", d));
-  groundGrad.addColorStop(1, mixColor("#5f9448", "#1d2a4a", d));
+  groundGrad.addColorStop(0, mixColor("#7cc24e", "#2a3a5e", d));
+  groundGrad.addColorStop(1, mixColor("#3f8f3a", "#1d2a4a", d));
   ctx.fillStyle = groundGrad;
   ctx.fillRect(0, horizon, W, H - horizon);
 
@@ -1271,7 +1281,7 @@ function draw(ctx: CanvasRenderingContext2D, st: DrawState, sim: RideSim, chapte
     ctx.closePath();
     ctx.fill();
   };
-  strip(1.16, 1.5, mixColor("#79a856", "#26355c", d));
+  strip(1.16, 1.5, mixColor("#5da843", "#26355c", d));
   strip(1.0, 1.16, mixColor("#eac79e", "#4a4460", d));
   strip(-1.16, -1.0, mixColor("#eac79e", "#4a4460", d));
 
@@ -1310,8 +1320,8 @@ function draw(ctx: CanvasRenderingContext2D, st: DrawState, sim: RideSim, chapte
   // ---- 路面：透视分段滚动（明暗带/路边线/车道虚线/铺装纹理） ----
   const SEG = GROUP_SPACING / 2;
   const bandStart = Math.floor((dispZ - 3) / SEG);
-  const roadA = mixColor("#e2a26c", "#4d4764", d);
-  const roadB = mixColor("#d18c59", "#423d58", d);
+  const roadA = mixColor("#eda76f", "#4d4764", d);
+  const roadB = mixColor("#dd9257", "#423d58", d);
   for (let i = bandStart + 24; i >= bandStart; i--) {
     const zFar = (i + 1) * SEG - dispZ;
     const zNear = i * SEG - dispZ;
@@ -1332,13 +1342,29 @@ function draw(ctx: CanvasRenderingContext2D, st: DrawState, sim: RideSim, chapte
     };
     // 两侧草地明暗带同速流动（近快远慢的地面参照）
     if (((i % 2) + 2) % 2 === 0) {
-      quad(-3.2, -1.16, mixColor("#7cab52", "#24345a", d, 0.5));
-      quad(1.16, 1.5, mixColor("#7cab52", "#24345a", d, 0.5));
+      quad(-3.2, -1.16, mixColor("#57a63e", "#24345a", d, 0.55));
+      quad(1.16, 1.5, mixColor("#57a63e", "#24345a", d, 0.55));
     }
     quad(-1, 1, i % 2 === 0 ? roadA : roadB);
     // 树影横扫带（每 5 段一道斜影，流动感强）
     if (((i % 5) + 5) % 5 === 2) {
       quad(-1, 1, `rgba(70,52,96,${0.1 * (1 - d * 0.5)})`, 0.14);
+    }
+    // 晚霞树影光斑（dappled light）：暖金光点随路面扫过
+    if (d < 0.8) {
+      for (let k = 0; k < 2; k++) {
+        const zz = zNear + hash(i, 281 + k) * SEG;
+        const ff = fOf(zz);
+        const xx = xOf(zz, -0.8 + hash(i, 283 + k) * 1.6);
+        const rr = Math.max(2, 26 * ff);
+        const gg = ctx.createRadialGradient(xx, yOf(ff), 0, xx, yOf(ff), rr);
+        gg.addColorStop(0, `rgba(255,205,130,${0.34 * (1 - d)})`);
+        gg.addColorStop(1, "rgba(255,205,130,0)");
+        ctx.fillStyle = gg;
+        ctx.beginPath();
+        ctx.ellipse(xx, yOf(ff), rr, rr * 0.32, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     // 路边线
     const edge = mixColor("#fff3d9", "#9791b8", d, 0.92);
@@ -1523,6 +1549,44 @@ function draw(ctx: CanvasRenderingContext2D, st: DrawState, sim: RideSim, chapte
       ctx.beginPath();
       ctx.arc(x, y, r * 4, 0, Math.PI * 2);
       ctx.fill();
+    }
+  }
+
+  // ---- 前景 rushing 层：虚化花丛从镜头左右/底部边缘高速掠过（速度感关键） ----
+  {
+    const fg = loadImg(fgFlowersImg);
+    if (fg.complete && fg.naturalWidth > 0) {
+      for (let i = 0; i < 6; i++) {
+        const cycle = 34;
+        const ph = (((i * 11.3 - dispZ) % cycle) + cycle) % cycle / cycle; // 0远→1近
+        if (ph < 0.45) continue;
+        const t = (ph - 0.45) / 0.55;
+        const side = i % 2 === 0 ? -1 : 1;
+        const size = W * (0.34 + t * 0.85);
+        const cx = W / 2 + side * (W * 0.34 + t * W * 0.42);
+        const cy = H * (0.62 + t * 0.48);
+        ctx.save();
+        ctx.globalAlpha = Math.min(0.92, t * 1.6) * (1 - d * 0.35);
+        if (side > 0) { ctx.translate(cx, 0); ctx.scale(-1, 1); ctx.translate(-cx, 0); }
+        ctx.drawImage(fg, cx - size / 2, cy - size / 2, size, size);
+        ctx.restore();
+      }
+    }
+    // 花瓣/光点向镜头后方 streaming（加速时拉长）
+    for (let i = 0; i < 26; i++) {
+      const cycle = 26;
+      const ph = (((hash(i, 307) * cycle - dispZ * (0.9 + hash(i, 311) * 0.5)) % cycle) + cycle) % cycle / cycle;
+      const side = hash(i, 313) > 0.5 ? 1 : -1;
+      const px = W / 2 + side * (0.08 + ph * 0.55) * W * (0.4 + hash(i, 317));
+      const py = horizon + ph * ph * (H - horizon) * 1.05 + Math.sin(time * 3 + i) * 4;
+      const len = (2 + ph * 10) * (0.7 + (boost - 1) * 1.6);
+      ctx.strokeStyle = d > 0.55 ? `rgba(255,240,190,${0.25 + ph * 0.5})` : `rgba(255,183,213,${0.3 + ph * 0.55})`;
+      ctx.lineWidth = 1.4 + ph * 2.2;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(px + side * len * 0.7, py + len);
+      ctx.stroke();
     }
   }
 
