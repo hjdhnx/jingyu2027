@@ -2,6 +2,8 @@
 // 治愈向：无战斗、无失败；水洼石子只轻轻减速。收集、遇见、许愿、遇见2027。
 // v1.0.1 骑行重做：真·伪3D向前骑行（canvas）——路面分段滚动、两边插画景物
 // 从消失点生成透视放大掠过、收集物与世界同速接近；远景只保留天空/落日/海面。
+// v1.0.2 鲸鱼娘真骑行动画：6 帧踩踏精灵（双腿交替/头发裙摆鲸尾飘动）+
+// canvas 轮辐/气门芯/曲柄层随速度真旋转，禁止整图抖动冒充骑行。
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import {
   CHAPTERS, CURRENCIES, DECORS, EVENTS, KEEPSAKES, MOOD_LINES, VERSION,
@@ -12,7 +14,13 @@ import type { SaveAdapter } from "./save-adapter";
 import posterImg from "./assets/poster.webp";
 import bgDuskImg from "./assets/bg-dusk.webp";
 import bgNightImg from "./assets/bg-night.webp";
-import riderSprite from "./assets/rider-sprite.webp";
+import riderF0 from "./assets/rider-f0.webp";
+import riderF1 from "./assets/rider-f1.webp";
+import riderF2 from "./assets/rider-f2.webp";
+import riderF3 from "./assets/rider-f3.webp";
+import riderF4 from "./assets/rider-f4.webp";
+import riderF5 from "./assets/rider-f5.webp";
+const RIDER_FRAMES = [riderF0, riderF1, riderF2, riderF3, riderF4, riderF5];
 import treeAImg from "./assets/tree-a.webp";
 import treeBImg from "./assets/tree-b.webp";
 import treeBlossomImg from "./assets/tree-blossom.webp";
@@ -650,7 +658,8 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
             <h2>🐳 鲸遇 v{VERSION} · 遇见2027</h2>
             <p>傍晚，海边，骑单车。鲸鱼娘沿着两旁有树的海边小路，骑向 2027。</p>
             <ul>
-              <li>🚲 v1.0.1 骑行大重做：真·向前骑行！路面、树影、路灯、花丛从远处迎面掠过，夜里路灯光圈依次亮起、萤火虫向后飘，摇铃还会轻轻加速</li>
+              <li>🚲 v1.0.2 鲸鱼娘真骑起来了：双脚交替踩踏板、车轮辐条真转动、头发裙摆鲸尾随风飘，摇铃加速时踩踏和轮转一起变快</li>
+              <li>🌅 真·向前骑行：路面、树影、路灯、花丛从远处迎面掠过，夜里路灯光圈依次亮起、萤火虫向后飘</li>
               <li>🚲 7 段路线：林荫道 → 海边长堤 → 灯塔坡 → 渔村 → 花树隧道 → 星空桥 → 2027广场</li>
               <li>🌇 左右换道收集晚霞光点、贝壳、花瓣、星星；水洼石子只轻轻减速，绝不失败</li>
               <li>🕊️ 沿途遇见海鸥、乌龟爷爷、小橘猫、小鲸鱼，聊天得纪念物与明信片</li>
@@ -1021,7 +1030,7 @@ function RideCanvas({ simRef, chapter }: { simRef: RefObject<RideSim>; chapter: 
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return; // jsdom 等无 canvas 环境直接跳过，逻辑不受影响
-    for (const src of [...Object.values(SPRITE_SRC), bgDuskImg, bgNightImg, riderSprite]) loadImg(src);
+    for (const src of [...Object.values(SPRITE_SRC), bgDuskImg, bgNightImg, ...RIDER_FRAMES]) loadImg(src);
 
     const st = {
       w: 366, h: 540, dpr: 1,
@@ -1057,7 +1066,7 @@ function RideCanvas({ simRef, chapter }: { simRef: RefObject<RideSim>; chapter: 
       st.lane += (laneTarget - st.lane) * Math.min(1, dt * 6.5);
       st.lean = Math.max(-0.16, Math.min(0.16, (st.lane - lanePrev) / Math.max(dt, 0.001) * 0.045));
       st.time += dt;
-      st.pedal += dt * (sim.paused ? 1.1 : 2.1 + speed * 0.5);
+      st.pedal += dt * (sim.paused ? 0 : Math.min(2.4, speed * 0.16)); // 踩踏圈/秒，与世界速度成比例，暂停冻结
       draw(ctx, st, sim, chapterRef.current);
     };
     raf = requestAnimationFrame(frame);
@@ -1699,13 +1708,16 @@ function drawRider(
   const baseY = p.yOf(f);
   const x = p.xOf(RIDER_Z, st.lane * 0.58);
   const height = p.H * 0.325;
-  const img = loadImg(riderSprite);
+  const frameIdx = ((Math.floor(st.pedal * RIDER_FRAMES.length) % RIDER_FRAMES.length) + RIDER_FRAMES.length) % RIDER_FRAMES.length;
+  const frameSrc = RIDER_FRAMES[frameIdx]!;
+  const img = loadImg(frameSrc);
   const width = img.complete && img.naturalWidth > 0
     ? height * (img.naturalWidth / img.naturalHeight)
-    : height * 0.87;
-  const speedFactor = sim.paused ? 0.25 : Math.min(1.4, 0.45 + sim.speed / 11);
-  const bob = Math.sin(st.pedal * Math.PI * 2) * 4.2 * speedFactor;
-  const sway = Math.sin(st.pedal * Math.PI) * 0.012 * speedFactor;
+    : height * 0.85;
+  const speedFactor = sim.paused ? 0 : Math.min(1.4, 0.45 + sim.speed / 11);
+  // 身体只随踩踏极轻起伏（帧动画本身已含腿/发/裙摆动作），不再整图抖动
+  const bob = Math.sin(st.pedal * Math.PI * 4) * 1.3 * speedFactor;
+  const sway = Math.sin(st.pedal * Math.PI * 2) * 0.006 * speedFactor;
 
   // 长影子（向左下拖，傍晚最长，夜里变淡）
   ctx.save();
@@ -1751,12 +1763,73 @@ function drawRider(
   ctx.rotate(st.lean + sway);
   ctx.drawImage(img, -width / 2, -height, width, height);
   if (p.d > 0.02) {
-    const dark = darkVersion(riderSprite, 0.5);
+    const dark = darkVersion(frameSrc, 0.5);
     if (dark) {
       ctx.globalAlpha = p.d * 0.55;
       ctx.drawImage(dark, -width / 2, -height, width, height);
       ctx.globalAlpha = 1;
     }
   }
+  // 车轮真转：辐条层+气门芯按轮转角连续旋转（轮转=踩踏×传动比），与世界速度成比例。
+  // 坐标为 6 帧精灵配准后的归一化轮轴（帧间车架/轮毂位置一致）。
+  const wheelAngle = st.pedal * Math.PI * 2 * 2.2;
+  const wheels = [
+    { cx: 0.316, cy: 0.875, rx: 0.124, ry: 0.105 }, // 后轮
+    { cx: 0.860, cy: 0.825, rx: 0.104, ry: 0.116 }, // 前轮
+  ];
+  for (const wh of wheels) {
+    const cx = -width / 2 + wh.cx * width;
+    const cy = -height + wh.cy * height;
+    const rx = wh.rx * width;
+    const ry = wh.ry * height;
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.lineCap = "round";
+    for (let i = 0; i < 14; i++) {
+      const a = wheelAngle + (i / 14) * Math.PI * 2;
+      ctx.strokeStyle = i % 7 === 0 ? "rgba(255,183,213,0.95)" : "rgba(96,128,156,0.62)";
+      ctx.lineWidth = i % 7 === 0 ? Math.max(1.4, width * 0.008) : Math.max(0.8, width * 0.004);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(cx + Math.cos(a) * rx, cy + Math.sin(a) * ry);
+      ctx.stroke();
+    }
+    // 气门芯小珠：转到哪一眼可见
+    const va = wheelAngle + 0.7;
+    ctx.fillStyle = "#ff8fb8";
+    ctx.beginPath();
+    ctx.arc(cx + Math.cos(va) * rx * 0.92, cy + Math.sin(va) * ry * 0.92, Math.max(2, width * 0.014), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = "rgba(90,120,148,0.95)";
+    ctx.beginPath();
+    ctx.arc(cx, cy, Math.max(2, width * 0.016), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // 曲柄/踏板与脚同步：角度取当前帧中心相位，踏板落在鞋底
+  const crankAngle = (frameIdx + 0.5) / RIDER_FRAMES.length * Math.PI * 2 + 0.5;
+  const crankX = -width / 2 + 0.559 * width;
+  const crankY = -height + 0.875 * height;
+  const crankRx = width * 0.052;
+  const crankRy = height * 0.044;
+  ctx.strokeStyle = "rgba(84,112,140,0.95)";
+  ctx.lineWidth = Math.max(1.6, width * 0.01);
+  ctx.lineCap = "round";
+  for (const sgn of [1, -1]) {
+    const px = crankX + Math.cos(crankAngle) * crankRx * sgn;
+    const py = crankY + Math.sin(crankAngle) * crankRy * sgn;
+    ctx.beginPath();
+    ctx.moveTo(crankX, crankY);
+    ctx.lineTo(px, py);
+    ctx.stroke();
+    ctx.fillStyle = "#7a5a44";
+    ctx.fillRect(px - width * 0.026, py - 1.5, width * 0.052, 3);
+  }
+  ctx.fillStyle = "#5f7f9c";
+  ctx.beginPath();
+  ctx.arc(crankX, crankY, Math.max(2.2, width * 0.018), 0, Math.PI * 2);
+  ctx.fill();
   ctx.restore();
 }

@@ -2,7 +2,7 @@
 // 单一 React 源码双供 Muse 空间与 VPM 模块；版本号单一源在此。
 // 无战斗、无失败惩罚：水洼石子只轻轻减速，收集与遇见是全部乐趣。
 
-export const VERSION = "1.0.1";
+export const VERSION = "1.0.2";
 export const SAVE_KEY = "jingyu2027-save-v1";
 
 /** 全界面统一数值格式（W/M/B，2 位小数去尾零）。 */
