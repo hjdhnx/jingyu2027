@@ -52,6 +52,8 @@ interface RideSim {
   items: RideItem[];
   bellAt: number;
   slowed: boolean;
+  holding: boolean; // 长按加速中（场景/加速键长按）
+  holdBoost: number; // 长按加速倍率，平滑升降（1→1.85→1），无体力惩罚
   darkOverride?: number; // 自测钩子指定天色（录夜路段/验收用），正常游玩不用
 }
 
@@ -96,7 +98,7 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
   const rideRef = useRef<RideState | null>(null);
   const simRef = useRef<RideSim>({
     worldZ: 0, speed: 0, darkness: 0, lane: 1, paused: true,
-    chapterIdx: 0, items: [], bellAt: 0, slowed: false,
+    chapterIdx: 0, items: [], bellAt: 0, slowed: false, holding: false, holdBoost: 1,
   });
   const versionTaps = useRef(0);
   const appliedRef = useRef(false);
@@ -168,7 +170,7 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
     const chapterIdx = CHAPTERS.findIndex((x) => x.id === chapter.id);
     simRef.current = {
       worldZ: 0, speed: 0, darkness: Math.min(0.88, chapterIdx * 0.09),
-      lane: 1, paused: false, chapterIdx, items: [], bellAt: 0, slowed: false,
+      lane: 1, paused: false, chapterIdx, items: [], bellAt: 0, slowed: false, holding: false, holdBoost: 1,
     };
     // 开局路上预置收集物（远近错落），一出发就有光迎面而来
     const seedItems: RideItem[] = Array.from({ length: 6 }, (_, i) => {
@@ -235,6 +237,8 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
       if (!prev || prev.finished || prev.activeEvent || prev.activeSecret) {
         sim.paused = true;
         sim.speed = 0;
+        sim.holding = false;
+        sim.holdBoost = 1;
         if (prev) { sim.lane = prev.lane; sim.items = prev.items; }
         return;
       }
@@ -249,8 +253,12 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
       const now = Date.now();
       const slowed = now < prev.slowUntil;
       const bellBoost = now - prev.bellAt < 2500 && prev.bellAt > 0 ? 1.25 : 1;
-      const speedMul = (testMode ? 12 : 1) * (slowed ? 0.4 : 1) * bellBoost;
       const dt = tickDt; // 真实 elapsed：卡顿/节流时世界速度仍与时间一致
+      // 长按加速：平滑升到 1.85 倍、松开平滑回落；世界/里程/踩踏/轮转同速，无惩罚
+      const holdTarget = sim.holding ? 1.85 : 1;
+      sim.holdBoost += (holdTarget - sim.holdBoost) * Math.min(1, dt * 3.2);
+      if (Math.abs(sim.holdBoost - holdTarget) < 0.01) sim.holdBoost = holdTarget;
+      const speedMul = (testMode ? 12 : 1) * (slowed ? 0.4 : 1) * bellBoost * sim.holdBoost;
       const baseRate = prev.chapter.distance / 55; // 约55秒一段
       const dist = prev.dist + baseRate * speedMul * dt;
       // 世界速度与里程同比例（倍速视觉封顶 ×5 防频闪，逻辑里程仍 ×12）
@@ -384,6 +392,7 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
       ride: () => ride,
       rideSim: () => simRef.current,
       setDarkness: (v: number | undefined) => { simRef.current.darkOverride = v; },
+      setHold: (h: boolean) => { simRef.current.holding = h; },
       startRide: (i: number) => { const c = CHAPTERS[i]; if (c) startRide(c); },
       moveLane,
       setTestMode,
@@ -515,6 +524,7 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
           equipped={equipped.map((d) => d.emoji)}
           testMode={testMode}
           onMove={moveLane}
+          onHoldChange={(h) => { simRef.current.holding = h; }}
           onChoose={(choiceIdx) => {
             const ev = ride.activeEvent ? EVENTS[ride.activeEvent] : null;
             if (!ev || ride.eventReply) return;
@@ -658,7 +668,7 @@ export function App({ saveAdapter }: { saveAdapter: SaveAdapter }) {
             <h2>🐳 鲸遇 v{VERSION} · 遇见2027</h2>
             <p>傍晚，海边，骑单车。鲸鱼娘沿着两旁有树的海边小路，骑向 2027。</p>
             <ul>
-              <li>🚲 v1.0.2 鲸鱼娘真骑起来了：双脚交替踩踏板、车轮辐条真转动、头发裙摆鲸尾随风飘，摇铃加速时踩踏和轮转一起变快</li>
+              <li>🚲 v1.0.2 鲸鱼娘真骑起来了：双脚交替踩踏板、车轮辐条真转动、头发裙摆鲸尾随风飘，摇铃加速时踩踏和轮转一起变快；长按屏幕或「长按加速」键还能持续加速，松开慢慢回到正常速度</li>
               <li>🌅 真·向前骑行：路面、树影、路灯、花丛从远处迎面掠过，夜里路灯光圈依次亮起、萤火虫向后飘</li>
               <li>🚲 7 段路线：林荫道 → 海边长堤 → 灯塔坡 → 渔村 → 花树隧道 → 星空桥 → 2027广场</li>
               <li>🌇 左右换道收集晚霞光点、贝壳、花瓣、星星；水洼石子只轻轻减速，绝不失败</li>
@@ -761,6 +771,7 @@ function RideScreen(props: {
   testMode: boolean;
   hasNext: boolean;
   onMove: (dir: -1 | 1) => void;
+  onHoldChange: (holding: boolean) => void;
   onChoose: (i: number) => void;
   onContinue: () => void;
   onQuit: () => void;
@@ -777,6 +788,28 @@ function RideScreen(props: {
   const progress = Math.min(100, (ride.dist / c.distance) * 100);
   const ev = ride.activeEvent ? EVENTS[ride.activeEvent] : null;
   const touchX = useRef<number | null>(null);
+  const [holding, setHolding] = useState(false);
+  const holdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const swiped = useRef(false);
+  const setHold = (h: boolean) => { setHolding(h); props.onHoldChange(h); };
+  const pressStart = (x: number) => {
+    touchX.current = x;
+    swiped.current = false;
+    if (holdTimer.current) clearTimeout(holdTimer.current);
+    // 按住 220ms 才算长按加速，短按/滑动不误触；加速中滑动仍可换道
+    holdTimer.current = setTimeout(() => { if (!swiped.current) setHold(true); }, 220);
+  };
+  const pressMove = (x: number) => {
+    const start = touchX.current;
+    if (start == null) return;
+    if (x - start > 28) { props.onMove(1); touchX.current = x; swiped.current = true; }
+    else if (start - x > 28) { props.onMove(-1); touchX.current = x; swiped.current = true; }
+  };
+  const pressEnd = () => {
+    if (holdTimer.current) clearTimeout(holdTimer.current);
+    touchX.current = null;
+    setHold(false);
+  };
   const slowed = Date.now() < ride.slowUntil;
   const chapterIdx = CHAPTERS.findIndex((x) => x.id === c.id);
   const darkness = Math.min(0.88, chapterIdx * 0.09 + (ride.dist / c.distance) * 0.5);
@@ -809,15 +842,12 @@ function RideScreen(props: {
 
       <div
         className="jy-scene"
-        onTouchStart={(e) => { touchX.current = e.touches[0]?.clientX ?? null; }}
-        onTouchEnd={(e) => {
-          const start = touchX.current;
-          const end = e.changedTouches[0]?.clientX;
-          touchX.current = null;
-          if (start == null || end == null) return;
-          if (end - start > 24) props.onMove(1);
-          else if (start - end > 24) props.onMove(-1);
-        }}
+        onPointerDown={(e) => pressStart(e.clientX)}
+        onPointerMove={(e) => pressMove(e.clientX)}
+        onPointerUp={pressEnd}
+        onPointerCancel={pressEnd}
+        onPointerLeave={pressEnd}
+        onContextMenu={(e) => e.preventDefault()}
       >
         {/* 真·伪3D向前骑行：canvas 世界（路面/景物/收集物/鲸鱼娘同速流动） */}
         <RideCanvas simRef={props.simRef} chapter={c} />
@@ -830,12 +860,24 @@ function RideScreen(props: {
         {slowed && <div className="jy-slow" style={{ left: `${LANE_X[ride.lane]}%` }}>💦</div>}
 
         {ride.toast && <div className="jy-ride-toast" role="status">{ride.toast}</div>}
-        <p className="jy-ride-hint">{darkness > 0.55 ? "夜路有点安静，收集萤火虫、摇铃，车灯会陪你" : "左右滑动换道，收集路上的光，留意秘密小路口"}</p>
+        {holding && <div className="jy-ride-toast" role="status">🚲💨 加速中…松开就慢下来</div>}
+        <p className="jy-ride-hint">{darkness > 0.55 ? "夜路有点安静，收集萤火虫、摇铃，长按屏幕加速，车灯会陪你" : "左右滑动换道 · 长按屏幕加速，收集路上的光，留意秘密小路口"}</p>
       </div>
 
       <div className="jy-ride-controls">
         <button type="button" onClick={() => props.onMove(-1)} aria-label="向左换道">◀ 向左</button>
         <button type="button" onClick={props.onBell} aria-label="摇车铃">🔔 摇铃</button>
+        <button
+          type="button"
+          className={holding ? "jy-hold-active" : undefined}
+          aria-label="长按加速"
+          aria-pressed={holding}
+          onPointerDown={(e) => { e.preventDefault(); setHold(true); }}
+          onPointerUp={() => setHold(false)}
+          onPointerCancel={() => setHold(false)}
+          onPointerLeave={() => setHold(false)}
+          onContextMenu={(e) => e.preventDefault()}
+        >🚲 长按加速</button>
         {props.testMode && (
           <>
             <button type="button" onClick={props.onTestCollect}>🚀+收集</button>
@@ -1485,8 +1527,8 @@ function draw(ctx: CanvasRenderingContext2D, st: DrawState, sim: RideSim, chapte
   }
 
   // 倍速/摇铃加速时的边缘风速线（克制，不晕）
-  if (!sim.paused && sim.speed > 13) {
-    ctx.strokeStyle = `rgba(255,248,232,${Math.min(0.3, (sim.speed - 13) * 0.012)})`;
+  if (!sim.paused && sim.speed > 9.5) {
+    ctx.strokeStyle = `rgba(255,248,232,${Math.min(0.38, (sim.speed - 9.5) * 0.03)})`;
     ctx.lineWidth = 2;
     ctx.lineCap = "round";
     for (let i = 0; i < 10; i++) {

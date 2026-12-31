@@ -128,6 +128,23 @@ function checkCommon(dom, errors, label) {
   clickText(dom, "向左");
   clickText(dom, "向右");
   clickText(dom, "摇铃");
+  // 长按加速：按住「长按加速」键速度明显提升，松开平滑回落
+  const holdBtn = buttons(dom).find((b) => (b.textContent ?? "").includes("长按加速"));
+  if (!holdBtn) problems.push("骑行画面缺长按加速键");
+  else {
+    await sleep(600);
+    const speedBefore = hook?.rideSim()?.speed ?? 0;
+    holdBtn.dispatchEvent(new dom.window.Event("pointerdown", { bubbles: true }));
+    await sleep(900);
+    const simHold = { ...hook?.rideSim() };
+    if (!(simHold?.holdBoost > 1.4)) problems.push(`长按加速倍率未提升 holdBoost=${simHold?.holdBoost}`);
+    if (!(simHold?.speed > speedBefore * 1.3)) problems.push(`长按加速速度未明显提升 ${speedBefore} -> ${simHold?.speed}`);
+    holdBtn.dispatchEvent(new dom.window.Event("pointerup", { bubbles: true }));
+    await sleep(900);
+    const simAfter = { ...hook?.rideSim() };
+    if (!(simAfter?.holdBoost < 1.25)) problems.push(`松开后未减速回落 holdBoost=${simAfter?.holdBoost}`);
+    console.log(`长按加速: speed ${speedBefore.toFixed(1)} -> ${simHold?.speed.toFixed(1)} (x${simHold?.holdBoost.toFixed(2)}) -> 松开 x${simAfter?.holdBoost.toFixed(2)}`);
+  }
   hook?.setTestMode(true);
   // 朋友事件（35%）→ 二选一 → 继续
   await waitFor(dom, (t) => t.includes("遇见了"), "朋友事件", 20000);
@@ -258,4 +275,4 @@ if (problems.length) {
   for (const p of problems) console.error(" -", p);
   process.exit(1);
 }
-console.log("smoke 全过：新玩家公告→首页→零资源兑换→骑行换道/摇铃→朋友事件→秘密/结算→存档落盘；老存档延续；零报错、按钮全有标签、版本号可见。");
+console.log("smoke 全过：新玩家公告→首页→零资源兑换→骑行换道/摇铃/长按加速→朋友事件→秘密/结算→存档落盘；老存档延续；零报错、按钮全有标签、版本号可见。");
